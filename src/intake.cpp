@@ -35,9 +35,9 @@ bool lift_limits_configured() {
 			2.0 * ARM_POSITION_TOLERANCE_DEGREES;
 }
 
-// void control_intake(int power) {
-// 	intake.move(power);
-// }
+void control_intake(int power) {
+	intake.move(power);
+}
 
 void control_lift(int power, bool lower_to_ground) {
 	static bool lowering_to_ground = false;

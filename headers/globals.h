@@ -22,6 +22,7 @@ extern const std::uint32_t DRIVE_PID_TIMEOUT_MS;
 extern const std::uint32_t DRIVE_PID_SETTLE_TIME_MS;
 extern const float ARM_GROUND_POSITION_DEGREES;
 extern const float ARM_UPPER_POSITION_DEGREES;
+extern bool largeChange;
 
 // ---------------------------------------
 // DEBUG PRINTS
@@ -38,6 +39,7 @@ extern pros::MotorGroup lift;
 extern pros::Motor support_left;
 extern pros::Motor support_right;
 
+extern pros::Motor intake;
 extern pros::MotorGroup left_main_mg;
 extern pros::MotorGroup right_main_mg;
 
