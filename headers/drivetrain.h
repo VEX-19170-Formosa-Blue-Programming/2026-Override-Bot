@@ -4,6 +4,8 @@
 #include "main.h"
 #include <cstdint>
 
+const float ROTATE_TOLERANCE = 1.5f;  // Stop tolerance for IMU rotation in degrees
+
 void arcade_drive_offset(float dir, float turn, float speed);  // Arcade movement scheme
 void set_drive_power(int left_power, int right_power);
 void stop_drive();

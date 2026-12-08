@@ -40,7 +40,6 @@ extern const std::uint32_t TURN_PID_SETTLE_TIME_MS;
 
 extern const float ARM_GROUND_POSITION_DEGREES;
 extern const float ARM_UPPER_POSITION_DEGREES;
-extern bool largeChange;
 
 // ---------------------------------------
 // DEBUG PRINTS

@@ -24,16 +24,53 @@
 namespace {
 
 // ---------------------------------------
+// VEX V5 OVERRIDE (2026-2027) AUTON TUNING
+// Adjust these distances (inches) and angles (degrees) for your starting tile.
+// All routines stay strictly on your side of the Autonomous Line (<SG7>)
+// and back clear of the Field Perimeter at the end (<SC8>, <SC4>).
+// ---------------------------------------
+namespace AutonTuning {
+	// Step 1: Alliance Goal (Preload score)
+	constexpr double TO_ALLIANCE_GOAL_IN        = 22.0;
+	constexpr double BACK_FROM_ALLIANCE_GOAL_IN = -10.0;
+
+	// Step 2: Pickup nearby Quadrant Pin (Red/Yellow or Blue/Yellow)
+	constexpr double TURN_TO_QUADRANT_PIN_DEG   = 48.0;
+	constexpr double TO_QUADRANT_PIN_IN         = 18.0;
+
+	// Step 3: Quadrant Short Neutral Goal
+	constexpr double TURN_TO_SHORT_GOAL_DEG     = 42.0;
+	constexpr double TO_SHORT_GOAL_IN           = 16.0;
+	constexpr double BACK_FROM_SHORT_GOAL_IN    = -10.0;
+
+	// Step 4: Second Quadrant Pin -> Short Neutral Goal (for 2+ Pins per Goal <SC8>)
+	constexpr double TURN_TO_SECOND_PIN_DEG     = -65.0;
+	constexpr double TO_SECOND_PIN_IN           = 16.0;
+	constexpr double TO_SHORT_GOAL_RETURN_IN    = 14.0;
+
+	// Step 5: Quadrant Toggle on Field Perimeter
+	constexpr double TURN_TO_TOGGLE_DEG         = -90.0;
+	constexpr double TO_TOGGLE_IN               = 20.0;
+	constexpr std::uint32_t TOGGLE_PUSH_MS      = 250;
+	constexpr double CLEAR_PERIMETER_IN         = -9.0;  // Must end clear of Toggle & Perimeter
+
+	// Manipulator timings (ms)
+	constexpr std::uint32_t INTAKE_SPIN_MS      = 450;
+	constexpr std::uint32_t OUTTAKE_PLACE_MS    = 350;
+	constexpr std::uint32_t LIFT_STEP_MS        = 320;
+}  // namespace AutonTuning
+
+// ---------------------------------------
 // AUTONOMOUS SELECTOR
 // ---------------------------------------
 constexpr int NUM_AUTONS = 5;
-int selected_auton = 1;  // Default: Red Quadrant Goal + Toggle
+int selected_auton = 1;  // Default: Red Quadrant AWP + Toggle
 
 const std::array<const char *, NUM_AUTONS> AUTON_NAMES = {
 	"0: Safe Preload",
-	"1: Red Goal+Toggle",
-	"2: Blue Goal+Toggle",
-	"3: AWP 2-Goal Split",
+	"1: Red Quad+Toggle",
+	"2: Blue Quad+Toggle",
+	"3: AWP 2-Goal Fast",
 	"4: Skills (60s)"
 };
 
@@ -59,8 +96,10 @@ void on_center_button() {
 	}
 }
 
-// Helper: safely pulse lift during auton only if arm limits are calibrated
-void auton_lift_to(int power, std::uint32_t duration_ms) {
+// ---------------------------------------
+// AUTON MANIPULATOR HELPERS
+// ---------------------------------------
+void auton_lift_ms(int power, std::uint32_t duration_ms) {
 	if (!lift_limits_configured()) {
 		return;
 	}
@@ -72,65 +111,105 @@ void auton_lift_to(int power, std::uint32_t duration_ms) {
 	control_lift(0, false);
 }
 
-// Routine 0: Guaranteed safe Preload score on Alliance Goal & clear perimeter
+void auton_place_pin() {
+	// Lower slightly onto Goal/Cup, outtake to release cleanly, then lift clear
+	auton_lift_ms(-100, AutonTuning::LIFT_STEP_MS);
+	control_intake(-127);
+	pros::delay(AutonTuning::OUTTAKE_PLACE_MS);
+	control_intake(0);
+	auton_lift_ms(100, 180);
+}
+
+void auton_grab_pin(double drive_in, double max_power = 75.0) {
+	control_intake(127);
+	drive_forward_inches(drive_in, max_power);
+	pros::delay(AutonTuning::INTAKE_SPIN_MS);
+	control_intake(30);  // Light hold power so Pin stays seated (<SG6>: max 1 Pin + 1 Cup)
+	auton_lift_ms(100, AutonTuning::LIFT_STEP_MS);
+}
+
+// ---------------------------------------
+// OVERRIDE AUTONOMOUS ROUTINES
+// ---------------------------------------
+
+// Routine 0: Guaranteed 0-violation Preload score + Perimeter clear (<SC8>)
 void auton_safe_preload() {
-	// Drive forward from Alliance Station into Alliance Goal, release Preload, back off perimeter
-	drive_forward_inches(24.0, 80.0);
-	auton_lift_to(-100, 350);
-	drive_forward_inches(-10.0, 80.0);
+	drive_forward_inches(AutonTuning::TO_ALLIANCE_GOAL_IN, 80.0);
+	auton_place_pin();
+	drive_forward_inches(AutonTuning::CLEAR_PERIMETER_IN, 80.0);
 }
 
-// Routine 1 & 2: Quadrant Alliance Goal + Flip Quadrant Toggle (mirrored by side_sign)
-// side_sign = +1.0 for Red, -1.0 for Blue
+// Routine 1 & 2: Quadrant 2-Goal + Toggle Flip (mirrored by side_sign: +1 Red, -1 Blue)
+// Scores Preload on Alliance Goal, stacks a Quadrant Pin on Short Neutral Goal,
+// flips the Quadrant Toggle to your Alliance color (+10 pts per yellow half <SC5>),
+// and backs clear of Toggle & Field Perimeter (<SC4>, <SC8>).
 void auton_quadrant_goal_and_toggle(double side_sign) {
-	// 1. Score Preload Pin onto Alliance Goal (5-10 pts)
-	drive_forward_inches(24.0, 85.0);
-	auton_lift_to(-100, 350);
-	drive_forward_inches(-10.0, 85.0);
+	// 1. Score Preload Pin (Alliance/Yellow) onto Alliance Goal
+	drive_forward_inches(AutonTuning::TO_ALLIANCE_GOAL_IN, 85.0);
+	auton_place_pin();
+	drive_forward_inches(AutonTuning::BACK_FROM_ALLIANCE_GOAL_IN, 85.0);
 
-	// 2. Turn toward nearby yellow/alliance Pin in our Quadrant (staying well behind Auto Line)
-	turn_relative(45.0 * side_sign);
-	drive_forward_inches(18.0, 80.0);
-	auton_lift_to(100, 350);
+	// 2. Collect nearby Quadrant Pin (staying behind Autonomous Line <SG7>)
+	turn_relative(AutonTuning::TURN_TO_QUADRANT_PIN_DEG * side_sign);
+	auton_grab_pin(AutonTuning::TO_QUADRANT_PIN_IN, 75.0);
 
-	// 3. Place second Pin on Quadrant Short Neutral Goal
-	turn_relative(45.0 * side_sign);
-	drive_forward_inches(16.0, 80.0);
-	auton_lift_to(-100, 350);
-	drive_forward_inches(-8.0, 80.0);
+	// 3. Place Pin onto Quadrant Short Neutral Goal (Goal #2)
+	turn_relative(AutonTuning::TURN_TO_SHORT_GOAL_DEG * side_sign);
+	drive_forward_inches(AutonTuning::TO_SHORT_GOAL_IN, 80.0);
+	auton_place_pin();
+	drive_forward_inches(AutonTuning::BACK_FROM_SHORT_GOAL_IN, 80.0);
 
-	// 4. Flip Quadrant Toggle to our Alliance color (turns yellow halves into 10 pts each)
-	//    and pull back so no robot touches the Toggle or Field Perimeter at end of auton.
-	turn_relative(-90.0 * side_sign);
-	drive_forward_inches(20.0, 85.0);
-	drive_timed(60, 60, 250);  // Gentle push to seat Toggle
-	drive_forward_inches(-8.0, 80.0);  // Clear Toggle & Field Perimeter for AWP eligibility
+	// 4. Flip Quadrant Toggle to Alliance color, then pull back so Toggle is uncontacted (<SC4>)
+	//    and robot is off the Field Perimeter (<SC8>)
+	turn_relative(AutonTuning::TURN_TO_TOGGLE_DEG * side_sign);
+	drive_forward_inches(AutonTuning::TO_TOGGLE_IN, 85.0);
+	drive_timed(55, 55, AutonTuning::TOGGLE_PUSH_MS);
+	drive_forward_inches(AutonTuning::CLEAR_PERIMETER_IN, 80.0);
 }
 
-// Routine 3: AWP 2-Goal Split (places Pins on 2 separate Goals on your side, clears perimeter)
+// Routine 3: AWP 2-Goal Split (2+ Pin Halves on each of 2 Goals in your Quadrant <SC8>)
 void auton_awp_two_goal_split() {
-	// Goal 1: Alliance Goal with Preload
-	drive_forward_inches(24.0, 85.0);
-	auton_lift_to(-100, 350);
-	drive_forward_inches(-12.0, 85.0);
+	// Goal 1 (Alliance Goal): Preload = 1 Alliance + 1 Yellow Pin Half (2 halves if Toggle set)
+	drive_forward_inches(AutonTuning::TO_ALLIANCE_GOAL_IN, 85.0);
+	auton_place_pin();
+	drive_forward_inches(AutonTuning::BACK_FROM_ALLIANCE_GOAL_IN, 85.0);
 
-	// Goal 2: Rotate to nearby Neutral Short Goal in Quadrant, grab Pin, and place
-	turn_relative(55.0);
-	drive_forward_inches(22.0, 85.0);
-	auton_lift_to(100, 350);
-	drive_forward_inches(12.0, 80.0);
-	auton_lift_to(-100, 350);
+	// Goal 2 (Short Neutral Goal): Grab Pin #1 and place
+	turn_relative(AutonTuning::TURN_TO_QUADRANT_PIN_DEG);
+	auton_grab_pin(AutonTuning::TO_QUADRANT_PIN_IN, 75.0);
+	turn_relative(AutonTuning::TURN_TO_SHORT_GOAL_DEG);
+	drive_forward_inches(AutonTuning::TO_SHORT_GOAL_IN, 80.0);
+	auton_place_pin();
+	drive_forward_inches(AutonTuning::BACK_FROM_SHORT_GOAL_IN, 80.0);
 
-	// Back clear of Goal and Field Perimeter (AWP requires 0 perimeter contact)
-	drive_forward_inches(-10.0, 80.0);
+	// Goal 2 Stack (Pin #2): Grab second Quadrant Pin and stack on Short Neutral Goal
+	turn_relative(AutonTuning::TURN_TO_SECOND_PIN_DEG);
+	auton_grab_pin(AutonTuning::TO_SECOND_PIN_IN, 75.0);
+	turn_relative(-AutonTuning::TURN_TO_SECOND_PIN_DEG);
+	drive_forward_inches(AutonTuning::TO_SHORT_GOAL_RETURN_IN, 80.0);
+	auton_place_pin();
+
+	// Back clear of Goal and Field Perimeter (<SC8>)
+	drive_forward_inches(AutonTuning::CLEAR_PERIMETER_IN, 80.0);
 }
 
-// Routine 4: 60-second Driver/Programming Skills starter (Goals + Toggle + Midfield finish)
+// Routine 4: 60-second Skills (Quadrant 1 + Quadrant 2 + Midfield Endgame Park)
 void auton_skills() {
+	// Clear & score Quadrant 1 (Alliance Goal + Short Neutral Goal + Toggle)
 	auton_quadrant_goal_and_toggle(1.0);
-	// Reposition toward Midfield for +8 pt Endgame parking & Midfield Goal ownership
+
+	// Cross to second Red Quadrant, score Short Neutral Goal + Toggle
+	turn_relative(-90.0);
+	drive_forward_inches(48.0, 90.0);
+	auton_grab_pin(18.0, 80.0);
+	turn_relative(90.0);
+	drive_forward_inches(16.0, 80.0);
+	auton_place_pin();
+	drive_forward_inches(-10.0, 80.0);
+
+	// Finish in Midfield for +8 pt Endgame bonus & Midfield Goal ownership (<SC5>, <SC6>)
 	turn_relative(-135.0);
-	drive_forward_inches(36.0, 90.0);
+	drive_forward_inches(34.0, 90.0);
 }
 
 }  // namespace
@@ -162,6 +241,7 @@ void initialize() {
 
 void disabled() {
 	stop_drive();
+	control_intake(0);
 }
 
 void competition_initialize() {
@@ -205,23 +285,22 @@ void autonomous() {
 	}
 
 	stop_drive();
+	control_intake(0);
 	pros::lcd::set_text(3, "Auton complete");
 }
 
 void opcontrol() {
-	
-	// User-controlled mode
 	pros::lcd::set_text(3, "User-controlled mode initialized");
 	std::uint32_t last_lcd_update = 0;
 	bool arm_calibration_warning_shown = false;
-	
+	bool turbo_boost = true;
 
 	while (true) {
-		if(master.get_digital(DIGITAL_Y)){
+		if (master.get_digital_new_press(DIGITAL_Y)) {
 			master.rumble(".");
-			largeChange = !largeChange;
+			turbo_boost = !turbo_boost;
 		}
-		printf("Hello World!\n");
+
 		// Handle controller connection status
 		if (!master.is_connected()) {
 			stop_drive();
@@ -229,17 +308,17 @@ void opcontrol() {
 			continue;
 		}
 
-		// Allow quick auton test from controller when NOT on a competition switch
+		// Allow quick auton test from controller when NOT on a competition switch (DIGITAL_A)
 		if (!pros::competition::is_connected() &&
-		    master.get_digital_new_press(DIGITAL_X)) {
+		    master.get_digital_new_press(DIGITAL_A)) {
 			run_autonomous();
 			pros::lcd::set_text(3, "User-controlled mode initialized");
 		}
 
 		// Get user input
-		int dir = master.get_analog(ANALOG_LEFT_Y);    // Gets amount forward/backward from left joystick
-		int turn = master.get_analog(ANALOG_RIGHT_X);  // Gets the turn left/right from right joystick
-		arcade_drive_offset(dir, turn, largeChange ? ROBOT_SPEED : ROBOT_SPEED * 0.75);
+		int dir = master.get_analog(ANALOG_LEFT_Y);
+		int turn = master.get_analog(ANALOG_RIGHT_X);
+		arcade_drive_offset(dir, turn, turbo_boost ? ROBOT_SPEED : ROBOT_SPEED * 0.75f);
 
 		const int intake_power = master.get_digital(DIGITAL_X) ? 127 :
 			master.get_digital(DIGITAL_B) ? -127 : 0;
@@ -256,12 +335,10 @@ void opcontrol() {
 			master.print(2, 0, "Set arm limits");
 			arm_calibration_warning_shown = true;
 		}
-		double arm_position = lift.get_position();
 
-
-        master.print(0, 0, "Turbo Boost Status: %d ", largeChange);
-		// Update diagnostics less often so LCD and sensor reads cannot delay control.
+		// Update diagnostics less often so LCD and controller radio are not flooded.
 		if (pros::millis() - last_lcd_update >= DEBUG_TIMEOUT) {
+			master.print(0, 0, "Turbo: %s", turbo_boost ? "ON " : "OFF");
 			pros::lcd::print(4, "IMU Hdg: %.1f  Rot: %.1f",
 			                 imu_sensor.get_heading(), imu_sensor.get_rotation());
 			pros::lcd::print(5, "L Pos: %.1f  R Pos: %.1f",
