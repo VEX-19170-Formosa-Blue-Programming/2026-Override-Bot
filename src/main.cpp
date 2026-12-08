@@ -209,11 +209,20 @@ void autonomous() {
 }
 
 void opcontrol() {
+	
+	// User-controlled mode
 	pros::lcd::set_text(3, "User-controlled mode initialized");
 	std::uint32_t last_lcd_update = 0;
 	bool arm_calibration_warning_shown = false;
+	
 
 	while (true) {
+		if(master.get_digital(DIGITAL_Y)){
+			master.rumble(".");
+			largeChange = !largeChange;
+		}
+		printf("Hello World!\n");
+		// Handle controller connection status
 		if (!master.is_connected()) {
 			stop_drive();
 			pros::delay(20);
@@ -228,13 +237,18 @@ void opcontrol() {
 		}
 
 		// Get user input
-		int dir = master.get_analog(ANALOG_LEFT_Y);
-		int turn = master.get_analog(ANALOG_RIGHT_X);
-		arcade_drive_offset(dir, turn, ROBOT_SPEED);
+		int dir = master.get_analog(ANALOG_LEFT_Y);    // Gets amount forward/backward from left joystick
+		int turn = master.get_analog(ANALOG_RIGHT_X);  // Gets the turn left/right from right joystick
+		arcade_drive_offset(dir, turn, largeChange ? ROBOT_SPEED : ROBOT_SPEED * 0.75);
+
+		const int intake_power = master.get_digital(DIGITAL_X) ? 127 :
+			master.get_digital(DIGITAL_B) ? -127 : 0;
 
 		const int lift_power = master.get_digital(DIGITAL_R1) ? 127 :
 			master.get_digital(DIGITAL_L1) ? -127 : 0;
 		const bool lower_arm = master.get_digital_new_press(DIGITAL_L2);
+
+		control_intake(intake_power);
 		control_lift(lift_power, lower_arm);
 
 		if (!arm_calibration_warning_shown && !lift_limits_configured()) {
@@ -242,8 +256,11 @@ void opcontrol() {
 			master.print(2, 0, "Set arm limits");
 			arm_calibration_warning_shown = true;
 		}
+		double arm_position = lift.get_position();
 
-		// Update diagnostics on lines 4-7 so lines 0-3 (auton selector & status) stay visible
+
+        master.print(0, 0, "Turbo Boost Status: %d ", largeChange);
+		// Update diagnostics less often so LCD and sensor reads cannot delay control.
 		if (pros::millis() - last_lcd_update >= DEBUG_TIMEOUT) {
 			pros::lcd::print(4, "IMU Hdg: %.1f  Rot: %.1f",
 			                 imu_sensor.get_heading(), imu_sensor.get_rotation());

@@ -39,8 +39,10 @@ extern const std::uint32_t TURN_PID_SETTLE_TIME_MS = 100;
 
 // Measure both encoder positions from one reference before enabling arm movement.
 extern const float ARM_GROUND_POSITION_DEGREES = 0.0f;
-extern const float ARM_UPPER_POSITION_DEGREES = 0.0f;
+extern const float ARM_UPPER_POSITION_DEGREES = 9999.0f;
 
+
+extern bool largeChange = true;
 // ---------------------------------------
 // DEBUG PRINTS
 // ---------------------------------------
@@ -62,7 +64,13 @@ pros::MotorGroup right_main_mg({11, 20}, pros::v5::MotorGears::blue);
 pros::Motor support_left(-2);
 pros::Motor support_right(12);
 
-pros::MotorGroup lift({-4, 15});
+pros::MotorGroup lift({-4,15});
+pros::Motor intake(6);
+// pros::MotorGroup left_main_mg({1, 10},pros::v5::MotorGears::blue);
+// pros::MotorGroup right_main_mg({-11, -20},pros::v5::MotorGears::blue);
 
+
+// pros::Motor support_left(2);
+// pros::Motor support_right(-12);
 // Sensors
 pros::Imu imu_sensor(17);

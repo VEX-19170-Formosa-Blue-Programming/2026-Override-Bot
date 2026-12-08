@@ -268,8 +268,136 @@ bool turn_relative(double delta_degrees, double max_power) {
 	return false;
 }
 
-void drive_timed(int left_power, int right_power, std::uint32_t duration_ms) {
-	set_drive_power(left_power, right_power);
-	pros::delay(duration_ms);
-	stop_drive();
+bool new_drive_forward_inches(double inches) {
+    const double HEADING_KP = 1.5;
+    const double HEADING_KD = 0.05;
+    const double HEADING_TOLERANCE = 2.0;
+
+    const double target_degrees =
+        (inches / (M_PI * WHEEL_DIAMETER_INCHES))
+        * 360.0 * (3.0 / 4.0);
+
+    // Reset encoders
+    left_main_mg.tare_position();
+    right_main_mg.tare_position();
+    support_left.tare_position();
+    support_right.tare_position();
+
+    // Remember original heading
+    const double target_heading = imu_sensor.get_rotation();
+
+    // PID state variables
+    double integral = 0.0;
+    double previous_error = target_degrees;
+    double previous_heading_error = 0.0;
+
+    std::uint32_t previous_time = pros::millis();
+    const std::uint32_t start_time = previous_time;
+
+    std::uint32_t settled_since = 0;
+    bool settling = false;
+
+    while (pros::millis() - start_time < DRIVE_PID_TIMEOUT_MS) {
+        const std::uint32_t now = pros::millis();
+
+        const double dt = std::max(
+            (now - previous_time) / 1000.0,
+            0.001
+        );
+
+        previous_time = now;
+
+        // Average drivetrain position
+        double position =
+            (average_left_position() +
+             average_right_position()) / 2.0;
+
+        double heading = imu_sensor.get_rotation();
+
+        // Sensor validation
+        if (!std::isfinite(position) ||
+            !std::isfinite(heading)) {
+            stop_drive();
+            return false;
+        }
+
+        // Calculate errors
+        double error = target_degrees - position;
+
+        double heading_error =
+            target_heading - heading;
+
+        // Distance PID
+        double forward = calculate_pid_output(
+            error,
+            dt,
+            integral,
+            previous_error
+        );
+
+        // Heading PD
+        double heading_derivative =
+            (heading_error - previous_heading_error) / dt;
+
+        double correction =
+            HEADING_KP * heading_error +
+            HEADING_KD * heading_derivative;
+
+        previous_heading_error = heading_error;
+
+        // Limit correction
+        correction = std::clamp(correction, -30.0, 30.0);
+
+        // Combine distance and heading outputs
+        double left_power = forward + correction;
+        double right_power = forward - correction;
+
+        // Proportional power normalization
+        double max_power = std::max(
+            std::fabs(left_power),
+            std::fabs(right_power)
+        );
+
+        if (max_power > DRIVE_PID_MAX_POWER) {
+            double scale = DRIVE_PID_MAX_POWER / max_power;
+
+            left_power *= scale;
+            right_power *= scale;
+        }
+
+        // Shared settling condition
+        bool distance_settled =
+            std::fabs(error) <= ROTATE_TOLERANCE;
+
+        bool heading_settled =
+            std::fabs(heading_error) <= HEADING_TOLERANCE;
+
+        if (distance_settled && heading_settled) {
+            stop_drive();
+
+            if (!settling) {
+                settled_since = now;
+                settling = true;
+            }
+
+            if (now - settled_since >=
+                DRIVE_PID_SETTLE_TIME_MS) {
+                return true;
+            }
+        } else {
+            settling = false;
+
+            // Move all motors together
+            left_main_mg.move(std::lround(left_power));
+            support_left.move(std::lround(left_power));
+
+            right_main_mg.move(std::lround(right_power));
+            support_right.move(std::lround(right_power));
+        }
+
+        pros::delay(10);
+    }
+
+    stop_drive();
+    return false;
 }
