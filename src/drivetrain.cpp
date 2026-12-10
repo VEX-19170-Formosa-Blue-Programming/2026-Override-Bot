@@ -141,7 +141,7 @@ bool new_drive_forward_inches(double inches) {
     const double HEADING_KP = 1.5;
     const double HEADING_KD = 0.05;
     const double HEADING_TOLERANCE = 2.0;
-
+    inches = inches * 2;
     const double target_degrees =
         (inches / (M_PI * WHEEL_DIAMETER_INCHES))
         * 360.0 * (3.0 / 4.0);

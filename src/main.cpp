@@ -99,7 +99,7 @@ void autonomous() {
 	// ===========================================
 	// BEGIN AUTONOMOUS ROUTINE
 	
-	const bool drive_completed = drive_forward_inches(24);
+	const bool drive_completed = new_drive_forward_inches(48);
 
 	// END AUTONOMOUS ROUTINE
 	// ===========================================

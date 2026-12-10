@@ -45,8 +45,8 @@ pros::MotorGroup right_main_mg({11, 20},pros::v5::MotorGears::blue);
 pros::Motor support_left(-2);
 pros::Motor support_right(12);
 
-pros::MotorGroup lift({-4,15});
-pros::Motor intake(6);
+pros::MotorGroup lift({-18,15});
+pros::Motor intake(9);
 // pros::MotorGroup left_main_mg({1, 10},pros::v5::MotorGears::blue);
 // pros::MotorGroup right_main_mg({-11, -20},pros::v5::MotorGears::blue);
 
@@ -54,4 +54,4 @@ pros::Motor intake(6);
 // pros::Motor support_left(2);
 // pros::Motor support_right(-12);
 // Sensors
-pros::Imu imu_sensor(17);
+pros::Imu imu_sensor(19);
