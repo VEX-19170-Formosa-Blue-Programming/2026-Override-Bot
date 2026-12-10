@@ -257,7 +257,7 @@ void autonomous() {
 	
 	
 	
-	const bool drive_completed = new_drive_forward_inches(48);
+	const bool drive_completed = drive_forward_inches(48,127);
 	
 	// Wait briefly if IMU is still calibrating (safety guard)
 	std::uint32_t cal_wait = 0;
