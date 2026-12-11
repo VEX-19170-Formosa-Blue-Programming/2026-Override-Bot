@@ -64,7 +64,7 @@ namespace AutonTuning {
 // AUTONOMOUS SELECTOR
 // ---------------------------------------
 constexpr int NUM_AUTONS = 5;
-int selected_auton = 1;  // Default: Red Quadrant AWP + Toggle
+int selected_auton = 0;  // Default: Red Quadrant AWP + Toggle
 
 const std::array<const char *, NUM_AUTONS> AUTON_NAMES = {
 	"0: Safe Preload",
@@ -133,12 +133,46 @@ void auton_grab_pin(double drive_in, double max_power = 75.0) {
 // ---------------------------------------
 
 // Routine 0: Guaranteed 0-violation Preload score + Perimeter clear (<SC8>)
+// void auton_safe_preload() {
+// 	drive_forward_inches(AutonTuning::TO_ALLIANCE_GOAL_IN, 80.0);
+// 	auton_place_pin();
+// 	drive_forward_inches(AutonTuning::CLEAR_PERIMETER_IN, 80.0);
+// }
 void auton_safe_preload() {
-	drive_forward_inches(AutonTuning::TO_ALLIANCE_GOAL_IN, 80.0);
-	auton_place_pin();
-	drive_forward_inches(AutonTuning::CLEAR_PERIMETER_IN, 80.0);
+    // Turn towards the alliance goal
+    turn_relative(45.0, 90.0);
+
+    // Approach the alliance goal
+    drive_forward_inches(AutonTuning::TO_ALLIANCE_GOAL_IN, 80.0);
+
+    // // Score the preloaded pin
+    // auton_place_pin();
+
+    // Reverse away from the goal
+    drive_forward_inches(AutonTuning::CLEAR_PERIMETER_IN, 80.0);
+
+    // Return to original orientation
+    turn_relative(-45.0, 90.0);
 }
 
+
+
+void greenerWorking(){
+	// Outbound route
+	drive_forward_inches(30.0, 90.0);
+	turn_relative(-45.0, 90.0);
+	drive_forward_inches(50.0, 90.0);
+	turn_relative(90.0, 90.0);
+	drive_forward_inches(25.0, 90.0);
+
+	// Return route
+	drive_forward_inches(-25.0, 90.0);
+	turn_relative(-90.0, 90.0);
+	drive_forward_inches(-50.0, 90.0);
+	turn_relative(45.0, 90.0);
+	drive_forward_inches(-30.0, 90.0);
+
+}
 // Routine 1 & 2: Quadrant 2-Goal + Toggle Flip (mirrored by side_sign: +1 Red, -1 Blue)
 // Scores Preload on Alliance Goal, stacks a Quadrant Pin on Short Neutral Goal,
 // flips the Quadrant Toggle to your Alliance color (+10 pts per yellow half <SC5>),
@@ -257,7 +291,7 @@ void autonomous() {
 	
 	
 	
-	const bool drive_completed = drive_forward_inches(48,127);
+
 	
 	// Wait briefly if IMU is still calibrating (safety guard)
 	std::uint32_t cal_wait = 0;
@@ -270,7 +304,8 @@ void autonomous() {
 
 	switch (selected_auton) {
 		case 0:
-			auton_safe_preload();
+			//auton_safe_preload();
+			greenerWorking();
 			break;
 		case 1:
 			auton_quadrant_goal_and_toggle(1.0);
@@ -301,6 +336,20 @@ void opcontrol() {
 	bool turbo_boost = true;
 
 	while (true) {
+		// PID testing using D-pad buttons
+		if (master.get_digital_new_press(DIGITAL_RIGHT)) {
+			turn_relative(90.0, 90.0);
+		}
+		else if (master.get_digital_new_press(DIGITAL_LEFT)) {
+			turn_relative(-90.0, 90.0);
+		}
+		else if (master.get_digital_new_press(DIGITAL_UP)) {
+			// drive_forward_inches(20.0, 50.0);
+			greenerWorking();
+		}
+		else if (master.get_digital_new_press(DIGITAL_DOWN)) {
+			drive_forward_inches(-20.0, 90.0);
+		}
 		if (master.get_digital_new_press(DIGITAL_Y)) {
 			master.rumble(".");
 			turbo_boost = !turbo_boost;

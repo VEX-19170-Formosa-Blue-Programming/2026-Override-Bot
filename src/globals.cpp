@@ -11,7 +11,7 @@
 std::uint32_t frame_count = 0;
 const float ROBOT_SPEED = 1.0f;
 extern const float WHEEL_DIAMETER_INCHES = 2.75f;  // Diameter of the drive wheels in inches
-extern const float DRIVE_GEAR_RATIO = 0.75f;       // External gear ratio (motor turns per wheel turn: 3/4 = 0.75)
+extern const float DRIVE_GEAR_RATIO = 1.1538f;       // External gear ratio (motor turns per wheel turn: 3/4 = 0.75)
 extern const float DRIVE_TOLERANCE_INCHES = 0.5f;  // Stop tolerance for linear drive in inches
 extern const float TURN_TOLERANCE_DEGREES = 1.5f;  // Stop tolerance for IMU turns in degrees
 
@@ -21,20 +21,20 @@ extern const float DRIVE_PID_KI = 0.2f;
 extern const float DRIVE_PID_KD = 0.6f;
 extern const float DRIVE_PID_MAX_POWER = 100.0f;
 extern const float DRIVE_PID_MAX_INTEGRAL_OUTPUT = 15.0f;
-extern const std::uint32_t DRIVE_PID_TIMEOUT_MS = 3500;
-extern const std::uint32_t DRIVE_PID_SETTLE_TIME_MS = 100;
+extern const std::uint32_t DRIVE_PID_TIMEOUT_MS = 3500; //3500
+extern const std::uint32_t DRIVE_PID_SETTLE_TIME_MS = 50;
 
 // Heading-hold PID while driving straight (fights drift using IMU)
 extern const float HEADING_PID_KP = 2.2f;
 extern const float HEADING_PID_KD = 0.15f;
 
 // Point-turn PID (error is in DEGREES from IMU, output is motor power -127..127)
-extern const float TURN_PID_KP = 1.8f;
-extern const float TURN_PID_KI = 0.05f;
+extern const float TURN_PID_KP = 3.0f;
+extern const float TURN_PID_KI = 0.0f;
 extern const float TURN_PID_KD = 0.15f;
 extern const float TURN_PID_MAX_POWER = 90.0f;
 extern const float TURN_PID_MAX_INTEGRAL_OUTPUT = 15.0f;
-extern const std::uint32_t TURN_PID_TIMEOUT_MS = 2500;
+extern const std::uint32_t TURN_PID_TIMEOUT_MS = 900; //2500
 extern const std::uint32_t TURN_PID_SETTLE_TIME_MS = 100;
 
 // Measure both encoder positions from one reference before enabling arm movement.
