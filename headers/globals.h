@@ -41,6 +41,9 @@ extern const std::uint32_t TURN_PID_SETTLE_TIME_MS;
 extern const float ARM_GROUND_POSITION_DEGREES;
 extern const float ARM_UPPER_POSITION_DEGREES;
 
+extern const float LIFT_KP;
+extern const int LIFT_MANUAL_POWER;
+extern const int LIFT_AUTON_MAX_POWER;
 // ---------------------------------------
 // DEBUG PRINTS
 // ---------------------------------------

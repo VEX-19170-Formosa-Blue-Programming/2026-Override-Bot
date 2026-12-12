@@ -38,8 +38,16 @@ extern const std::uint32_t TURN_PID_TIMEOUT_MS = 1800;
 extern const std::uint32_t TURN_PID_SETTLE_TIME_MS = 100;
 
 // Measure both encoder positions from one reference before enabling arm movement.
-extern const float ARM_GROUND_POSITION_DEGREES = 15.0f;
-extern const float ARM_UPPER_POSITION_DEGREES = 87.0f;
+// Lift configuration
+extern const float ARM_GROUND_POSITION_DEGREES = 0.0f;
+extern const float ARM_UPPER_POSITION_DEGREES = 72.0f;
+
+// Lift proportional controller
+extern const float LIFT_KP = 0.8f;
+
+// Lift motor power limits
+extern const int LIFT_MANUAL_POWER = 40;
+extern const int LIFT_AUTON_MAX_POWER = 50;
 
 // ---------------------------------------
 // DEBUG PRINTS

@@ -266,7 +266,7 @@ void auton_skills() {
 void initialize() {
 
 	lift.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
-	lift.tare_position();
+	initialize_lift();
 	left_main_mg.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
 
 	right_main_mg.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
