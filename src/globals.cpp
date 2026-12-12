@@ -34,7 +34,7 @@ extern const float TURN_PID_KI = 0.0f;
 extern const float TURN_PID_KD = 0.15f;
 extern const float TURN_PID_MAX_POWER = 90.0f;
 extern const float TURN_PID_MAX_INTEGRAL_OUTPUT = 15.0f;
-extern const std::uint32_t TURN_PID_TIMEOUT_MS = 900; //2500
+extern const std::uint32_t TURN_PID_TIMEOUT_MS = 1800;
 extern const std::uint32_t TURN_PID_SETTLE_TIME_MS = 100;
 
 // Measure both encoder positions from one reference before enabling arm movement.

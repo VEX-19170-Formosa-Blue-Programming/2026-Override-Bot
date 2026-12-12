@@ -145,8 +145,8 @@ void auton_safe_preload() {
     // Approach the alliance goal
     drive_forward_inches(AutonTuning::TO_ALLIANCE_GOAL_IN, 80.0);
 
-    // // Score the preloaded pin
-    // auton_place_pin();
+    // Score the preloaded pin
+    auton_place_pin();
 
     // Reverse away from the goal
     drive_forward_inches(AutonTuning::CLEAR_PERIMETER_IN, 80.0);
@@ -174,9 +174,6 @@ void greenerWorking(){
 
 }
 // Routine 1 & 2: Quadrant 2-Goal + Toggle Flip (mirrored by side_sign: +1 Red, -1 Blue)
-// Scores Preload on Alliance Goal, stacks a Quadrant Pin on Short Neutral Goal,
-// flips the Quadrant Toggle to your Alliance color (+10 pts per yellow half <SC5>),
-// and backs clear of Toggle & Field Perimeter (<SC4>, <SC8>).
 void auton_quadrant_goal_and_toggle(double side_sign) {
 	// 1. Score Preload Pin (Alliance/Yellow) onto Alliance Goal
 	drive_forward_inches(AutonTuning::TO_ALLIANCE_GOAL_IN, 85.0);
@@ -255,6 +252,7 @@ void auton_skills() {
  */
 void initialize() {
 	lift.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
+	lift.tare_position();
 	left_main_mg.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
 	right_main_mg.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
 	support_left.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
@@ -304,8 +302,7 @@ void autonomous() {
 
 	switch (selected_auton) {
 		case 0:
-			//auton_safe_preload();
-			greenerWorking();
+			auton_safe_preload();
 			break;
 		case 1:
 			auton_quadrant_goal_and_toggle(1.0);
@@ -336,19 +333,20 @@ void opcontrol() {
 	bool turbo_boost = true;
 
 	while (true) {
-		// PID testing using D-pad buttons
-		if (master.get_digital_new_press(DIGITAL_RIGHT)) {
-			turn_relative(90.0, 90.0);
-		}
-		else if (master.get_digital_new_press(DIGITAL_LEFT)) {
-			turn_relative(-90.0, 90.0);
-		}
-		else if (master.get_digital_new_press(DIGITAL_UP)) {
-			// drive_forward_inches(20.0, 50.0);
-			greenerWorking();
-		}
-		else if (master.get_digital_new_press(DIGITAL_DOWN)) {
-			drive_forward_inches(-20.0, 90.0);
+		// PID testing using D-pad buttons (disabled when connected to competition switch)
+		if (!pros::competition::is_connected()) {
+			if (master.get_digital_new_press(DIGITAL_RIGHT)) {
+				turn_relative(90.0, 90.0);
+			}
+			else if (master.get_digital_new_press(DIGITAL_LEFT)) {
+				turn_relative(-90.0, 90.0);
+			}
+			else if (master.get_digital_new_press(DIGITAL_UP)) {
+				greenerWorking();
+			}
+			else if (master.get_digital_new_press(DIGITAL_DOWN)) {
+				drive_forward_inches(-20.0, 90.0);
+			}
 		}
 		if (master.get_digital_new_press(DIGITAL_Y)) {
 			master.rumble(".");
@@ -386,6 +384,7 @@ void opcontrol() {
 
 		if (!arm_calibration_warning_shown && !lift_limits_configured()) {
 			master.print(1, 0, "ARM DISABLED");
+			pros::delay(50);
 			master.print(2, 0, "Set arm limits");
 			arm_calibration_warning_shown = true;
 		}
