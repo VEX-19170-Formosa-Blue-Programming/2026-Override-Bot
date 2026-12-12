@@ -38,8 +38,8 @@ extern const std::uint32_t TURN_PID_TIMEOUT_MS = 900; //2500
 extern const std::uint32_t TURN_PID_SETTLE_TIME_MS = 100;
 
 // Measure both encoder positions from one reference before enabling arm movement.
-extern const float ARM_GROUND_POSITION_DEGREES = 0.0f;
-extern const float ARM_UPPER_POSITION_DEGREES = 9999.0f;
+extern const float ARM_GROUND_POSITION_DEGREES = 15.0f;
+extern const float ARM_UPPER_POSITION_DEGREES = 87.0f;
 
 // ---------------------------------------
 // DEBUG PRINTS
@@ -58,12 +58,14 @@ pros::Controller master(pros::E_CONTROLLER_MASTER);
 pros::MotorGroup left_main_mg({-1, -10}, pros::v5::MotorGears::blue);
 pros::MotorGroup right_main_mg({11, 20}, pros::v5::MotorGears::blue);
 
+
 // 5.5W support motors (fixed 200 RPM internal gearing; not used for PID encoder feedback)
 pros::Motor support_left(-2);
 pros::Motor support_right(12);
 
-pros::MotorGroup lift({-18,15});
+pros::MotorGroup lift({-18,6});
 pros::Motor intake(9);
+pros::Motor claw_Motor(17);
 // pros::MotorGroup left_main_mg({1, 10},pros::v5::MotorGears::blue);
 // pros::MotorGroup right_main_mg({-11, -20},pros::v5::MotorGears::blue);
 
@@ -72,3 +74,6 @@ pros::Motor intake(9);
 // pros::Motor support_right(-12);
 // Sensors
 pros::Imu imu_sensor(19);
+pros::Rotation lift_rotation(8);
+pros::adi::DigitalOut claw('H', false);
+

@@ -53,6 +53,7 @@ extern const int DEBUG_TIMEOUT;
 
 extern pros::Controller master;
 extern pros::MotorGroup lift;
+extern pros::Motor claw_Motor;
 extern pros::Motor support_left;
 extern pros::Motor support_right;
 
@@ -61,3 +62,6 @@ extern pros::MotorGroup left_main_mg;
 extern pros::MotorGroup right_main_mg;
 
 extern pros::Imu imu_sensor;
+
+extern pros::Rotation lift_rotation;
+extern pros::adi::DigitalOut claw;

@@ -173,6 +173,19 @@ void greenerWorking(){
 	drive_forward_inches(-30.0, 90.0);
 
 }
+
+void auton_flip_toggle(){
+	// Bump the toggle
+    drive_timed(75, 75, 300);
+
+    // Maintain pressure to complete the flip
+    drive_timed(40, 40, 150);
+
+    // Back away from the toggle
+    drive_forward_inches(-6.0, 80.0);
+
+    stop_drive();
+}
 // Routine 1 & 2: Quadrant 2-Goal + Toggle Flip (mirrored by side_sign: +1 Red, -1 Blue)
 // Scores Preload on Alliance Goal, stacks a Quadrant Pin on Short Neutral Goal,
 // flips the Quadrant Toggle to your Alliance color (+10 pts per yellow half <SC5>),
@@ -254,8 +267,10 @@ void auton_skills() {
  * All other competition modes are blocked by initialize
  */
 void initialize() {
+
 	lift.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
 	left_main_mg.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
+
 	right_main_mg.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
 	support_left.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
 	support_right.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
@@ -379,25 +394,30 @@ void opcontrol() {
 
 		const int lift_power = master.get_digital(DIGITAL_R1) ? 127 :
 			master.get_digital(DIGITAL_L1) ? -127 : 0;
+			
 		const bool lower_arm = master.get_digital_new_press(DIGITAL_L2);
 
 		control_intake(intake_power);
 		control_lift(lift_power, lower_arm);
 
 		if (!arm_calibration_warning_shown && !lift_limits_configured()) {
-			master.print(1, 0, "ARM DISABLED");
-			master.print(2, 0, "Set arm limits");
+			// master.print(1, 0, "ARM DISABLED");
+			// master.print(2, 0, "Set arm limits");
 			arm_calibration_warning_shown = true;
 		}
 
 		// Update diagnostics less often so LCD and controller radio are not flooded.
 		if (pros::millis() - last_lcd_update >= DEBUG_TIMEOUT) {
-			master.print(0, 0, "Turbo: %s", turbo_boost ? "ON " : "OFF");
+			master.print(0, 0,"Lift: %.2f deg",lift_rotation.get_position() / 100.0);
+			//master.print(0, 0, "Turbo: %s", turbo_boost ? "ON " : "OFF");
+			
+
 			pros::lcd::print(4, "IMU Hdg: %.1f  Rot: %.1f",
 			                 imu_sensor.get_heading(), imu_sensor.get_rotation());
 			pros::lcd::print(5, "L Pos: %.1f  R Pos: %.1f",
 			                 left_main_mg.get_position(), right_main_mg.get_position());
 			last_lcd_update = pros::millis();
+			
 		}
 
 		pros::delay(20);
