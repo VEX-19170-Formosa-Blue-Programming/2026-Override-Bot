@@ -1,9 +1,8 @@
 # Robot Characteristics
 
 ## Drive Train
-- Four 11W motors + Two 5.5W motors Intake:
-	- Three motors per side. They rotate to the same direction. **Blue Cartridge**
-- `drive_forward_inches` uses encoder-feedback PID to control each side independently. Tune `DRIVE_PID_KP`, `DRIVE_PID_KI`, and `DRIVE_PID_KD` in `src/globals.cpp`; `DRIVE_PID_MAX_POWER` limits its motor command for safer testing. The move stops after it stays within `ROTATE_TOLERANCE` for `DRIVE_PID_SETTLE_TIME_MS` or returns `false` at `DRIVE_PID_TIMEOUT_MS`.
+- Four 11W motors (left ports 1, 10; right ports 11, 20) + two 5.5W support motors (left 2, right 12): three motors per side, all turning the same direction. 11W motors: **Blue Cartridge**.
+- Straight drives (`drive_forward_inches` / `drive_distance`) run a distance PID on the average of the 11W motor encoders (`DRIVE_PID_KP/KI/KD`, capped at `DRIVE_PID_MAX_POWER`) and hold the robot's target heading from the IMU (`HEADING_PID_KP/KD`). A drive ends when it has stayed within `DRIVE_TOLERANCE_INCHES` for `DRIVE_PID_SETTLE_TIME_MS`, when it stalls (`STALL_TIME_MS`), or at its timeout (`DRIVE_TIMEOUT_BASE_MS` + `DRIVE_TIMEOUT_MS_PER_INCH` per inch, at most `DRIVE_PID_TIMEOUT_MS`). All values are in `src/globals.cpp`.
 ## Intake
 - REMOVED from the code: the floor intake roller (port 9) did not work. Pins are grabbed and released by the claw only. The claw is on the BACK of the robot (opposite the intake) and only grips standing Pins.
 ## Pneumatic Clamp
