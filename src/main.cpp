@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -27,7 +28,8 @@ namespace {
 // ---------------------------------------
 // AUTONOMOUS SELECTOR (brain buttons, or controller arrows while disabled)
 // ---------------------------------------
-int selected_auton = 0;
+// Written by the LCD-button task and the competition_initialize task: atomic.
+std::atomic<int> selected_auton{0};
 volatile bool auton_test_requested = false;
 std::uint32_t last_auton_ms = 0;
 
@@ -42,7 +44,8 @@ void show_auton_on_controller() {
 }
 
 void select_auton(int delta) {
-	selected_auton = (selected_auton + delta + NUM_AUTONS) % NUM_AUTONS;
+	int cur = selected_auton.load();
+	while (!selected_auton.compare_exchange_weak(cur, (cur + delta + NUM_AUTONS) % NUM_AUTONS)) {}
 	update_auton_lcd();
 	show_auton_on_controller();
 }
@@ -72,11 +75,11 @@ void run_auton_test() {
  */
 void initialize() {
 
-	lift.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
-	initialize_lift();
-	left_main_mg.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
-
-	right_main_mg.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
+	// MotorGroup::set_brake_mode(mode) only sets motor index 0; *_all sets every motor.
+	lift.set_brake_mode_all(pros::E_MOTOR_BRAKE_HOLD);
+	const bool lift_ok = initialize_lift();
+	left_main_mg.set_brake_mode_all(pros::E_MOTOR_BRAKE_BRAKE);
+	right_main_mg.set_brake_mode_all(pros::E_MOTOR_BRAKE_BRAKE);
 	support_left.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
 	support_right.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
 
@@ -84,7 +87,7 @@ void initialize() {
 	pros::lcd::set_text(0, "Calibrating IMU...");
 
 	// Blocking reset ensures full ~2s IMU calibration before auton/opcontrol starts
-	imu_sensor.reset(true);
+	const bool imu_ok = imu_sensor.reset(true) == 1;
 	imu_sensor.tare_rotation();
 	set_pose(0.0, 0.0, 0.0);
 	start_odometry();
@@ -94,6 +97,13 @@ void initialize() {
 	pros::lcd::register_btn2_cb(on_right_button);
 	update_auton_lcd();
 	show_auton_on_controller();
+	if (!imu_ok) {
+		pros::lcd::set_text(6, "IMU FAIL: check port/cable");
+	}
+	if (!lift_ok) {
+		pros::lcd::set_text(4, "LIFT INIT FAILED: arm down?");
+		pros::lcd::set_text(5, "Check rotation sensor");
+	}
 }
 
 void disabled() {
@@ -107,17 +117,34 @@ void disabled() {
 void competition_initialize() {
 	update_auton_lcd();
 	show_auton_on_controller();
+	int shown = selected_auton.load();
+	std::uint32_t last_print = pros::millis();
 	while (true) {
 		if (master.get_digital_new_press(DIGITAL_LEFT)) select_auton(-1);
 		if (master.get_digital_new_press(DIGITAL_RIGHT)) select_auton(1);
+		// The controller drops prints sent < 50 ms apart, so a brain-button change can
+		// be lost. Re-send until the controller is showing the current pick.
+		const int now = selected_auton.load();
+		if (now != shown && pros::millis() - last_print >= 60) {
+			show_auton_on_controller();
+			shown = now;
+			last_print = pros::millis();
+		}
 		pros::delay(20);
 	}
 }
 
 void autonomous() {
-	// Wait briefly if IMU is still calibrating (safety guard)
+	// Wait briefly if the IMU is still calibrating. get_status() is a bit field and
+	// reads 0xFF on error (which also has the CALIBRATING bit set), so a missing or
+	// faulted IMU must not count as "calibrating" or auton would idle for 2.5 s.
 	std::uint32_t cal_wait = 0;
-	while (imu_sensor.is_calibrating() && cal_wait < 2500) {
+	while (cal_wait < 2500) {
+		const auto status = static_cast<std::uint32_t>(imu_sensor.get_status());
+		if (status == static_cast<std::uint32_t>(pros::E_IMU_STATUS_ERROR) ||
+		    (status & static_cast<std::uint32_t>(pros::E_IMU_STATUS_CALIBRATING)) == 0) {
+			break;
+		}
 		pros::delay(20);
 		cal_wait += 20;
 	}

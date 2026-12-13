@@ -26,13 +26,24 @@
 #include <cmath>
 #include <cstdio>
 
+// Field symmetry (manual Fig. FO-2): Red and Blue map onto each other by a 180 deg
+// rotation about the field centre, NOT a mirror. A routine therefore runs unchanged
+// for either alliance colour from the matching start tile. What does change is
+// WHICH of the two quadrants on your side you start in; those two are mirror
+// images, so every routine comes as a pair:
+//   "R" = first turn is to the right (clockwise, positive heading)
+//   "L" = same routine mirrored (every turn negated)
+// Pick by start tile, not by alliance colour.
+// Names stay <= 15 chars so they fit on one controller line.
 const std::array<const char *, NUM_AUTONS> AUTON_NAMES = {
-	"0: Safe Preload",
-	"1: Red Quad+Toggle",
-	"2: Blue Quad+Toggle",
-	"3: AWP 2-Goal Fast",
-	"4: Skills (60s)",
-	"5: Do Nothing"
+	"0 Safe Pre R",
+	"1 Safe Pre L",
+	"2 Quad+Tgl R",
+	"3 Quad+Tgl L",
+	"4 AWP 2Goal R",
+	"5 AWP 2Goal L",
+	"6 Skills 60s",
+	"7 Do Nothing"
 };
 
 namespace {
@@ -54,10 +65,9 @@ namespace AutonTuning {
 	constexpr double TO_SHORT_GOAL_IN           = 16.0;
 	constexpr double BACK_FROM_SHORT_GOAL_IN    = -10.0;
 
-	// Step 4: Second Quadrant Pin -> Short Neutral Goal (2+ Pin Halves per Goal <SC8>)
+	// Step 4: Second Quadrant Pin -> back to the Short Neutral Goal by odometry (2+ Pin Halves per Goal <SC8>)
 	constexpr double TURN_TO_SECOND_PIN_DEG     = -65.0;
 	constexpr double TO_SECOND_PIN_IN           = 16.0;
-	constexpr double TO_SHORT_GOAL_RETURN_IN    = 14.0;
 
 	// Step 5: Quadrant Toggle on Field Perimeter
 	constexpr double TURN_TO_TOGGLE_DEG         = -90.0;
@@ -162,24 +172,25 @@ void approach_goal(double drive_in, double max_power) {
 void flip_toggle() {
 	drive_timed(75, 75, 300);  // bump the toggle
 	drive_timed(40, 40, 150);  // keep pressure to finish the flip
-	drive_distance(-6.0, power(80.0));
+	drive_distance(CLEAR_PERIMETER_IN, power(80.0));  // same clearance as the other routine ends
 }
 
 // ---------------------------------------
 // ROUTINES
 // ---------------------------------------
 
-// Routine 0: preload only. Lowest risk.
-void auton_safe_preload() {
-	turn_relative(45.0, 90.0);
+// Routines 0 & 1: preload only. Lowest risk.
+// side_sign mirrors every turn: +1 = "R" start tile, -1 = "L" start tile.
+void auton_safe_preload(double side_sign) {
+	turn_relative(45.0 * side_sign, 90.0);
 	approach_goal(TO_ALLIANCE_GOAL_IN, 80.0);
 	place_pin();
 	drive_distance(CLEAR_PERIMETER_IN, chained(80.0));
-	turn_relative(-45.0, 90.0);
+	turn_relative(-45.0 * side_sign, 90.0);
 }
 
-// Routines 1 & 2: Alliance Goal + Short Neutral Goal + Toggle.
-// side_sign mirrors every turn (+1 / -1).
+// Routines 2 & 3: Alliance Goal + Short Neutral Goal + Toggle.
+// side_sign mirrors every turn: +1 = "R" start tile, -1 = "L" start tile.
 void auton_quadrant_goal_and_toggle(double side_sign) {
 	// 1. Preload onto the Alliance Goal
 	approach_goal(TO_ALLIANCE_GOAL_IN, 85.0);
@@ -202,33 +213,39 @@ void auton_quadrant_goal_and_toggle(double side_sign) {
 	flip_toggle();
 }
 
-// Routine 3: AWP. Preload on Alliance Goal (2 halves) + 2 Pins on Short Goal (4 halves)
+// Routines 4 & 5: AWP. Preload on Alliance Goal (2 halves) + 2 Pins on Short Goal (4 halves)
 // = 6 halves on 2 Goals, then off the Perimeter (<SC8>).
-void auton_awp_two_goal_split() {
+// side_sign mirrors every turn: +1 = "R" start tile, -1 = "L" start tile.
+void auton_awp_two_goal_split(double side_sign) {
 	approach_goal(TO_ALLIANCE_GOAL_IN, 85.0);
 	place_pin();
 	drive_distance(BACK_FROM_ALLIANCE_GOAL_IN, chained(85.0));
 
 	// Pin #1 -> Short Neutral Goal
-	turn_relative(TURN_TO_QUADRANT_PIN_DEG);
+	turn_relative(TURN_TO_QUADRANT_PIN_DEG * side_sign);
 	grab_pin(TO_QUADRANT_PIN_IN, 75.0);
-	turn_relative(TURN_TO_SHORT_GOAL_DEG);
+	turn_relative(TURN_TO_SHORT_GOAL_DEG * side_sign);
 	approach_goal(TO_SHORT_GOAL_IN, 80.0);
+	// Remember where the robot was when it scored, so Pin #2 can come straight back
+	// here. (Undoing the -65 deg turn would only restore the heading: the robot would
+	// drive parallel to its first approach and pass ~14 in beside the Goal.)
+	const Pose short_goal = get_pose();
 	place_pin();
 	drive_distance(BACK_FROM_SHORT_GOAL_IN, chained(80.0));
 
 	// Pin #2 -> stack on the Short Neutral Goal
-	turn_relative(TURN_TO_SECOND_PIN_DEG);
+	turn_relative(TURN_TO_SECOND_PIN_DEG * side_sign);
 	grab_pin(TO_SECOND_PIN_IN, 75.0);
-	turn_relative(-TURN_TO_SECOND_PIN_DEG);
-	approach_goal(TO_SHORT_GOAL_RETURN_IN, 80.0);
+	turn_to_point(short_goal.x, short_goal.y);
+	const Pose here = get_pose();
+	approach_goal(std::hypot(short_goal.x - here.x, short_goal.y - here.y), 80.0);  // lowers near the Goal
 	place_pin();
 
 	// Back clear of the Goal and the Field Perimeter (<SC8>)
 	drive_distance(CLEAR_PERIMETER_IN, power(80.0));
 }
 
-// Routine 4: 60 s Programming Skills. Quadrant 1, then quadrant 2, then park in
+// Routine 6: 60 s Programming Skills. Quadrant 1, then quadrant 2, then park in
 // the Midfield (+8). If anything runs slow, skip straight to the park.
 void auton_skills() {
 	auton_quadrant_goal_and_toggle(1.0);
@@ -256,14 +273,25 @@ std::uint32_t run_auton_routine(int index) {
 	auton_start_ms = pros::millis();
 	set_pose(0.0, 0.0, 0.0);  // the robot may have been rotated since the IMU calibrated
 
+	// Without a calibrated lift every lift target is refused, so the routines would
+	// open the claw / clamp at an unknown arm height. The arm is at rest at the start
+	// of auton, so retry once; if it still fails, don't move.
+	if (index != AUTON_DO_NOTHING && !lift_limits_configured() && !initialize_lift()) {
+		std::printf("[auton] lift not calibrated: skipping routine %d\n", index);
+		pros::lcd::set_text(4, "AUTON SKIPPED: lift not init");
+		return elapsed_ms();
+	}
+
 	switch (index) {
-		case 0: auton_safe_preload(); break;
-		case 1: auton_quadrant_goal_and_toggle(1.0); break;
-		case 2: auton_quadrant_goal_and_toggle(-1.0); break;
-		case 3: auton_awp_two_goal_split(); break;
-		case 4: auton_skills(); break;
-		case 5: break;
-		default: auton_safe_preload(); break;
+		case 0: auton_safe_preload(1.0); break;
+		case 1: auton_safe_preload(-1.0); break;
+		case 2: auton_quadrant_goal_and_toggle(1.0); break;
+		case 3: auton_quadrant_goal_and_toggle(-1.0); break;
+		case 4: auton_awp_two_goal_split(1.0); break;
+		case 5: auton_awp_two_goal_split(-1.0); break;
+		case 6: auton_skills(); break;
+		case AUTON_DO_NOTHING: break;
+		default: auton_safe_preload(1.0); break;
 	}
 
 	stop_drive();

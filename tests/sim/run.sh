@@ -32,9 +32,13 @@ if [[ $baseline_ok == 1 ]]; then
 	echo
 	echo "== auton time, old (main) vs new (current src), simulated ms"
 	printf '%-22s %8s %8s %8s\n' routine old new delta
-	names=("0 Safe Preload" "1 Red Quad+Toggle" "2 Blue Quad+Toggle" "3 AWP 2-Goal" "4 Skills" "5 Do Nothing")
-	for i in 0 1 2 3 4 5; do
-		o=$(awk -v i=$i '$1=="TIMING" && $2=="old" && $3==i {print $4}' "$out/baseline.log")
+	# new index -> old (main) index for the same routine; mirrored "L" variants
+	# are compared against the old routine they mirror.
+	names=("0 Safe Pre R" "1 Safe Pre L" "2 Quad+Tgl R" "3 Quad+Tgl L" "4 AWP 2Goal R" "5 AWP 2Goal L" "6 Skills 60s" "7 Do Nothing")
+	old_of=(0 0 1 2 3 3 4 5)
+	for i in 0 1 2 3 4 5 6 7; do
+		oi=${old_of[$i]}
+		o=$(awk -v i=$oi '$1=="TIMING" && $2=="old" && $3==i {print $4}' "$out/baseline.log")
 		n=$(awk -v i=$i '$1=="TIMING" && $2=="new" && $3==i {print $4}' "$out/current.log")
 		if [[ -n "$o" && -n "$n" ]]; then d=$((n - o)); else d="-"; fi
 		printf '%-22s %8s %8s %8s\n' "${names[$i]}" "${o:--}" "${n:--}" "$d"

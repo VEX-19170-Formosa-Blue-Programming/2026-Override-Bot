@@ -3,7 +3,8 @@
 #include <array>
 #include <cstdint>
 
-constexpr int NUM_AUTONS = 6;
+constexpr int NUM_AUTONS = 8;
+constexpr int AUTON_DO_NOTHING = 7;  // index of "Do Nothing" in AUTON_NAMES
 extern const std::array<const char *, NUM_AUTONS> AUTON_NAMES;
 
 // Runs routine `index` (see AUTON_NAMES). Returns elapsed milliseconds.

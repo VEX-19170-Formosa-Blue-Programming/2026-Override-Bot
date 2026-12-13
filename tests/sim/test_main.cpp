@@ -1,4 +1,5 @@
 // Simulation tests for the CURRENT code in src/ (drivetrain, intake/lift, auton, globals).
+#include <cstring>
 #include "check.hpp"
 #include "sim.hpp"
 
@@ -200,7 +201,8 @@ void test_autons() {
 		sim::place_robot(0.0, 0.0, 0.0);
 		const std::uint32_t t = run_auton_routine(i);
 		const Pose p = get_pose();
-		const std::uint32_t limit = i == 4 ? 60000 : 15000;
+		const bool skills = std::strstr(AUTON_NAMES[i], "Skills") != nullptr;
+		const std::uint32_t limit = skills ? 60000 : 15000;
 		expect(t < limit, AUTON_NAMES[i], "%u ms (limit %u); true end (%.1f,%.1f,%.1f) odom (%.1f,%.1f)", t, limit,
 		       sim::state().x, sim::state().y, sim::state().heading_deg, p.x, p.y);
 		std::printf("TIMING new %d %u %.2f %.2f %.2f\n", i, t, sim::state().x, sim::state().y,
