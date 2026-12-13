@@ -11,7 +11,7 @@
 std::uint32_t frame_count = 0;
 const float ROBOT_SPEED = 1.0f;
 extern const float WHEEL_DIAMETER_INCHES = 2.75f;  // Diameter of the drive wheels in inches
-extern const float DRIVE_GEAR_RATIO = 1.1538f;       // External gear ratio (motor turns per wheel turn: 3/4 = 0.75)
+extern const float DRIVE_GEAR_RATIO = 1.1538f;       // External gear ratio (motor turns per wheel turn)
 extern const float DRIVE_TOLERANCE_INCHES = 0.5f;  // Stop tolerance for linear drive in inches
 extern const float TURN_TOLERANCE_DEGREES = 1.5f;  // Stop tolerance for IMU turns in degrees
 
@@ -46,8 +46,8 @@ extern const float ARM_UPPER_POSITION_DEGREES = 72.0f;
 extern const float LIFT_KP = 0.8f;
 
 // Lift motor power limits
-extern const int LIFT_MANUAL_POWER = 40;
-extern const int LIFT_AUTON_MAX_POWER = 50;
+extern const int LIFT_MANUAL_POWER = 127;
+extern const int LIFT_AUTON_MAX_POWER = 60;
 
 // ---------------------------------------
 // DEBUG PRINTS

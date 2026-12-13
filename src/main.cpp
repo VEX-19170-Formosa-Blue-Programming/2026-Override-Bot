@@ -51,13 +51,11 @@ namespace AutonTuning {
 	// Step 5: Quadrant Toggle on Field Perimeter
 	constexpr double TURN_TO_TOGGLE_DEG         = -90.0;
 	constexpr double TO_TOGGLE_IN               = 20.0;
-	constexpr std::uint32_t TOGGLE_PUSH_MS      = 250;
 	constexpr double CLEAR_PERIMETER_IN         = -9.0;  // Must end clear of Toggle & Perimeter
 
 	// Manipulator timings (ms)
 	constexpr std::uint32_t INTAKE_SPIN_MS      = 450;
 	constexpr std::uint32_t OUTTAKE_PLACE_MS    = 350;
-	constexpr std::uint32_t LIFT_STEP_MS        = 320;
 }  // namespace AutonTuning
 
 // ---------------------------------------
@@ -99,33 +97,25 @@ void on_center_button() {
 // ---------------------------------------
 // AUTON MANIPULATOR HELPERS
 // ---------------------------------------
-void auton_lift_ms(int power, std::uint32_t duration_ms) {
-	if (!lift_limits_configured()) {
-		return;
-	}
-	const std::uint32_t start = pros::millis();
-	while (pros::millis() - start < duration_ms) {
-		control_lift(power, false);
-		pros::delay(20);
-	}
-	control_lift(0, false);
-}
-
 void auton_place_pin() {
-	// Lower slightly onto Goal/Cup, outtake to release cleanly, then lift clear
-	auton_lift_ms(-100, AutonTuning::LIFT_STEP_MS);
+	// Lower onto Goal/Cup, open claw & outtake to release cleanly, then raise clear
+	lift_to_position(12.0);
+	set_claw(false);
 	control_intake(-127);
 	pros::delay(AutonTuning::OUTTAKE_PLACE_MS);
 	control_intake(0);
-	auton_lift_ms(100, 180);
+	lift_to_position(45.0);
 }
 
 void auton_grab_pin(double drive_in, double max_power = 75.0) {
+	set_claw(false);
+	lift_to_position(0.0);
 	control_intake(127);
 	drive_forward_inches(drive_in, max_power);
 	pros::delay(AutonTuning::INTAKE_SPIN_MS);
+	set_claw(true);
 	control_intake(30);  // Light hold power so Pin stays seated (<SG6>: max 1 Pin + 1 Cup)
-	auton_lift_ms(100, AutonTuning::LIFT_STEP_MS);
+	lift_to_position(45.0);
 }
 
 // ---------------------------------------
@@ -207,8 +197,7 @@ void auton_quadrant_goal_and_toggle(double side_sign) {
 	//    and robot is off the Field Perimeter (<SC8>)
 	turn_relative(AutonTuning::TURN_TO_TOGGLE_DEG * side_sign);
 	drive_forward_inches(AutonTuning::TO_TOGGLE_IN, 85.0);
-	drive_timed(55, 55, AutonTuning::TOGGLE_PUSH_MS);
-	drive_forward_inches(AutonTuning::CLEAR_PERIMETER_IN, 80.0);
+	auton_flip_toggle();
 }
 
 // Routine 3: AWP 2-Goal Split (2+ Pin Halves on each of 2 Goals in your Quadrant <SC8>)
@@ -392,31 +381,30 @@ void opcontrol() {
 
 		const int lift_power = master.get_digital(DIGITAL_R1) ? 127 :
 			master.get_digital(DIGITAL_L1) ? -127 : 0;
-			
+
+		if (master.get_digital_new_press(DIGITAL_R2)) {
+			toggle_claw();
+		}
+
 		const bool lower_arm = master.get_digital_new_press(DIGITAL_L2);
 
 		control_intake(intake_power);
 		control_lift(lift_power, lower_arm);
 
 		if (!arm_calibration_warning_shown && !lift_limits_configured()) {
-			master.print(1, 0, "ARM DISABLED");
-			pros::delay(50);
-			master.print(2, 0, "Set arm limits");
+			master.print(1, 0, "LIFT SENSOR ERR");
 			arm_calibration_warning_shown = true;
 		}
 
 		// Update diagnostics less often so LCD and controller radio are not flooded.
-		if (pros::millis() - last_lcd_update >= DEBUG_TIMEOUT) {
-			master.print(0, 0,"Lift: %.2f deg",lift_rotation.get_position() / 100.0);
-			//master.print(0, 0, "Turbo: %s", turbo_boost ? "ON " : "OFF");
-			
+		if (pros::millis() - last_lcd_update >= static_cast<std::uint32_t>(DEBUG_TIMEOUT)) {
+			master.print(0, 0, "Lift: %.2f deg", lift_rotation.get_position() / 100.0);
 
 			pros::lcd::print(4, "IMU Hdg: %.1f  Rot: %.1f",
 			                 imu_sensor.get_heading(), imu_sensor.get_rotation());
 			pros::lcd::print(5, "L Pos: %.1f  R Pos: %.1f",
 			                 left_main_mg.get_position(), right_main_mg.get_position());
 			last_lcd_update = pros::millis();
-			
 		}
 
 		pros::delay(20);
