@@ -30,7 +30,7 @@ namespace {
 // ---------------------------------------
 // Written by the LCD-button task and the competition_initialize task: atomic.
 std::atomic<int> selected_auton{0};
-volatile bool auton_test_requested = false;
+std::atomic<bool> auton_test_requested{false};  // set by the LCD task, consumed by opcontrol
 std::uint32_t last_auton_ms = 0;
 
 void update_auton_lcd() {
@@ -201,10 +201,12 @@ void opcontrol() {
 		}
 
 		// Allow quick auton test from controller when NOT on a competition switch (DIGITAL_A)
-		if (!pros::competition::is_connected() &&
-		    (master.get_digital_new_press(DIGITAL_A) || auton_test_requested)) {
-			auton_test_requested = false;
-			run_auton_test();
+		if (!pros::competition::is_connected()) {
+			// Read and clear in one step so a brain press that lands in between is not
+			// lost; both sources are consumed so one press never runs the test twice.
+			const bool brain_request = auton_test_requested.exchange(false);
+			const bool controller_request = master.get_digital_new_press(DIGITAL_A);
+			if (brain_request || controller_request) run_auton_test();
 		}
 
 		// Get user input
