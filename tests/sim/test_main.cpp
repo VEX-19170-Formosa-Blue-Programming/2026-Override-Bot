@@ -210,6 +210,21 @@ void test_autons() {
 	}
 }
 
+// The fixed match routine (no selector): it must be a real routine that ends inside
+// the 15 s autonomous period, since nothing on the robot can change it at an event.
+void test_fixed_routine() {
+	std::printf("\n8b. fixed match routine (AUTON_ROUTINE)\n");
+	expect(AUTON_ROUTINE >= 0 && AUTON_ROUTINE < NUM_AUTONS, "AUTON_ROUTINE in range", "%d", AUTON_ROUTINE);
+	if (AUTON_ROUTINE < 0 || AUTON_ROUTINE >= NUM_AUTONS) return;
+	fresh();
+	lift_home();
+	sim::place_robot(0.0, 0.0, 0.0);
+	const std::uint32_t t = run_auton_routine(AUTON_ROUTINE);
+	const bool skills = std::strstr(AUTON_NAMES[AUTON_ROUTINE], "Skills") != nullptr;
+	expect(skills || t < 15000, "AUTON_ROUTINE finishes in the 15 s period", "%s: %u ms",
+	       AUTON_NAMES[AUTON_ROUTINE], t);
+}
+
 // Extra probes beyond the brief: harsher conditions the robot will meet.
 void test_robustness() {
 	std::printf("\n9. robustness probes\n");
@@ -445,6 +460,7 @@ int main() {
 	test_odometry();
 	test_lift();
 	test_autons();
+	test_fixed_routine();
 	test_robustness();
 	test_motion_cancel();
 	test_driver_controls();

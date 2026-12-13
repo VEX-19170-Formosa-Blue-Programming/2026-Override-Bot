@@ -77,6 +77,13 @@ extern const int LIFT_AUTON_MAX_POWER;
 extern const int DEBUG_TIMEOUT;
 
 // ---------------------------------------
+// AUTONOMOUS (no selector: change the routine here)
+// ---------------------------------------
+
+extern const int AUTON_ROUTINE;                    // index into AUTON_NAMES (src/auton.cpp)
+extern const std::uint32_t AUTON_PRACTICE_HOLD_MS; // practice: hold A this long to run it
+
+// ---------------------------------------
 // ROBOT PARTS
 // ---------------------------------------
 

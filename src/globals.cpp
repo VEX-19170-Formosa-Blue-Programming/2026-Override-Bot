@@ -95,6 +95,20 @@ extern const int LIFT_AUTON_MAX_POWER = 60;
 const int DEBUG_TIMEOUT = 1000;  // Timeout in milliseconds for debug prints
 
 // ---------------------------------------
+// AUTONOMOUS
+// ---------------------------------------
+
+// The one routine the robot runs. There is no menu: on a field it runs when
+// autonomous starts; in practice, hold A on the controller for 1 s.
+//   0 Safe Pre R    1 Safe Pre L
+//   2 Quad+Tgl R    3 Quad+Tgl L
+//   4 AWP 2Goal R   5 AWP 2Goal L
+//   6 Skills 60s    7 Do Nothing  (use 7 when the partner's auton is better)
+// (Names and order: AUTON_NAMES in src/auton.cpp. An out-of-range value runs Do Nothing.)
+extern const int AUTON_ROUTINE = 2;  // Quad + Toggle, R start tile
+extern const std::uint32_t AUTON_PRACTICE_HOLD_MS = 1000;
+
+// ---------------------------------------
 // ROBOT PARTS
 // ---------------------------------------
 
