@@ -15,6 +15,17 @@
  *  - Back-off moves are chained (no brake + settle) straight into the next turn.
  *  - Turns are measured from the intended heading, so errors no longer add up.
  *  - Motions that are blocked end early (stall detection) instead of timing out.
+ *
+ * CLAW ON THE BACK, NO INTAKE:
+ *  The floor intake roller was removed (it did not work). The claw is on the BACK of
+ *  the robot and only grips Pins that are STANDING UP. So every routine drives
+ *  claw-first, which means backwards: START THE ROBOT WITH ITS CLAW (BACK) FACING
+ *  THE FIRST GOAL. Relative to the old front-first routines the robot is placed
+ *  turned 180 deg; every drive is reversed and every turn is unchanged, so the
+ *  robot covers exactly the same path over the field and all distances/angles
+ *  below keep their meaning ("inches toward the Goal/Pin").
+ *  Pins are taken precisely: the arm is fully down and the claw open BEFORE the
+ *  last few inches, which are driven slowly so the Pin is not knocked over.
  * */
 
 #include "auton.h"
@@ -81,9 +92,14 @@ namespace AutonTuning {
 	constexpr double LIFT_CLEAR_DEG             = 25.0;  // claw is off the Pin above this: safe to back away
 	constexpr double LOWER_BEFORE_GOAL_IN       = 4.0;   // start lowering this far before the Goal (0 = lower on arrival)
 
-	// Manipulator timings
-	constexpr std::uint32_t INTAKE_SPIN_MS      = 450;
-	constexpr std::uint32_t OUTTAKE_PLACE_MS    = 350;
+	// Precise claw pickup of a standing Pin (claw is on the back)
+	constexpr double PIN_SLOW_ZONE_IN           = 6.0;   // last inches into a Pin are driven slowly
+	constexpr double PIN_APPROACH_POWER         = 35.0;  // slow enough not to knock the Pin over
+	constexpr std::uint32_t ARM_DOWN_WAIT_MS    = 700;   // arm must be down before the slow zone
+
+	// Claw timings (pneumatic)
+	constexpr std::uint32_t CLAW_CLOSE_MS       = 200;   // grip fully closed before lifting
+	constexpr std::uint32_t CLAW_RELEASE_MS     = 250;   // claw fully open before lifting off the Goal
 	constexpr std::uint32_t LIFT_CLEAR_TIMEOUT_MS = 800;
 
 	// Chaining: back-offs hand over to the next turn this close to their target
@@ -131,29 +147,38 @@ MotionOptions chained(double max_power) {
 // MANIPULATOR HELPERS
 // ---------------------------------------
 
-// Robot is at the Goal. Lower to release height, open, push the Pin off, and
-// start raising. Returns once the claw is clear, with the arm still rising.
+// The claw is on the back: "toward" the claw is reverse. These keep every routine
+// written as "inches toward the Goal/Pin" (positive) or "away from it" (negative).
+bool drive_claw_first(double inches, const MotionOptions &opts) {
+	return drive_distance(-inches, opts);
+}
+
+// Robot is at the Goal (claw over it). Lower to release height, open the claw and
+// let the Pin drop, then start raising. Returns once the claw is clear of the Pin,
+// with the arm still rising.
 void place_pin() {
 	lift_to_position(LIFT_PLACE_DEG);  // usually already there (set during the approach)
 	set_claw(false);
-	control_intake(-127);
-	pros::delay(OUTTAKE_PLACE_MS);
-	control_intake(0);
+	pros::delay(CLAW_RELEASE_MS);
 	lift_set_target(LIFT_CARRY_DEG);
 	wait_lift_above(LIFT_CLEAR_DEG, LIFT_CLEAR_TIMEOUT_MS);
 }
 
-// Drive `drive_in` into a Pin with the arm down and intake running, clamp it, and
-// start lifting to carry height in the background.
+// Back the claw `drive_in` inches into a STANDING Pin and grip it. Precise on
+// purpose: the arm is all the way down and the claw open before the last
+// PIN_SLOW_ZONE_IN inches, which are driven slowly so the Pin stays upright.
+// The arm starts rising to carry height in the background.
 void grab_pin(double drive_in, double max_power = 75.0) {
 	set_claw(false);
 	lift_set_target(LIFT_GROUND_DEG);
-	control_intake(127);
-	drive_distance(drive_in, power(max_power));
-	lift_wait(600);  // normally already down: the arm lowered during the drive
-	pros::delay(INTAKE_SPIN_MS);
+	const double fast_in = drive_in - PIN_SLOW_ZONE_IN;
+	// Not chained: if the arm is still lowering, the robot must be stopped while it
+	// waits, not rolling toward the Pin.
+	if (fast_in > 0.0) drive_claw_first(fast_in, power(max_power));
+	lift_wait(ARM_DOWN_WAIT_MS);  // normally already down: the arm lowered during the drive
+	drive_claw_first(std::min(drive_in, PIN_SLOW_ZONE_IN), power(PIN_APPROACH_POWER));
 	set_claw(true);
-	control_intake(30);  // light hold so the Pin stays seated (<SG6>: max 1 Pin + 1 Cup)
+	pros::delay(CLAW_CLOSE_MS);
 	lift_set_target(LIFT_CARRY_DEG);
 }
 
@@ -164,15 +189,18 @@ void approach_goal(double drive_in, double max_power) {
 	MotionOptions o = power(max_power);
 	o.trigger_at = std::max(0.0, std::fabs(drive_in) - LOWER_BEFORE_GOAL_IN);
 	o.on_trigger = [] { lift_set_target(LIFT_PLACE_DEG); };
-	drive_distance(drive_in, o);
+	drive_claw_first(drive_in, o);
 }
 
 // Push the Toggle over, then back off so neither the Toggle (<SC4>) nor the
 // Perimeter (<SC8>) is touched when auton ends.
+// The robot arrives back-first, so the push is backwards with the arm raised to
+// carry height (claw clear of the Toggle).
 void flip_toggle() {
-	drive_timed(75, 75, 300);  // bump the toggle
-	drive_timed(40, 40, 150);  // keep pressure to finish the flip
-	drive_distance(CLEAR_PERIMETER_IN, power(80.0));  // same clearance as the other routine ends
+	lift_set_target(LIFT_CARRY_DEG);
+	drive_timed(-75, -75, 300);  // bump the toggle
+	drive_timed(-40, -40, 150);  // keep pressure to finish the flip
+	drive_claw_first(CLEAR_PERIMETER_IN, power(80.0));  // same clearance as the other routine ends
 }
 
 // ---------------------------------------
@@ -185,7 +213,7 @@ void auton_safe_preload(double side_sign) {
 	turn_relative(45.0 * side_sign, 90.0);
 	approach_goal(TO_ALLIANCE_GOAL_IN, 80.0);
 	place_pin();
-	drive_distance(CLEAR_PERIMETER_IN, chained(80.0));
+	drive_claw_first(CLEAR_PERIMETER_IN, chained(80.0));
 	turn_relative(-45.0 * side_sign, 90.0);
 }
 
@@ -195,7 +223,7 @@ void auton_quadrant_goal_and_toggle(double side_sign) {
 	// 1. Preload onto the Alliance Goal
 	approach_goal(TO_ALLIANCE_GOAL_IN, 85.0);
 	place_pin();
-	drive_distance(BACK_FROM_ALLIANCE_GOAL_IN, chained(85.0));
+	drive_claw_first(BACK_FROM_ALLIANCE_GOAL_IN, chained(85.0));
 
 	// 2. Collect the nearby Quadrant Pin (staying behind the Autonomous Line <SG7>)
 	turn_relative(TURN_TO_QUADRANT_PIN_DEG * side_sign);
@@ -205,11 +233,11 @@ void auton_quadrant_goal_and_toggle(double side_sign) {
 	turn_relative(TURN_TO_SHORT_GOAL_DEG * side_sign);
 	approach_goal(TO_SHORT_GOAL_IN, 80.0);
 	place_pin();
-	drive_distance(BACK_FROM_SHORT_GOAL_IN, chained(80.0));
+	drive_claw_first(BACK_FROM_SHORT_GOAL_IN, chained(80.0));
 
 	// 4. Flip the Quadrant Toggle, then pull clear
 	turn_relative(TURN_TO_TOGGLE_DEG * side_sign);
-	drive_distance(TO_TOGGLE_IN, chained(85.0));
+	drive_claw_first(TO_TOGGLE_IN, chained(85.0));
 	flip_toggle();
 }
 
@@ -219,7 +247,7 @@ void auton_quadrant_goal_and_toggle(double side_sign) {
 void auton_awp_two_goal_split(double side_sign) {
 	approach_goal(TO_ALLIANCE_GOAL_IN, 85.0);
 	place_pin();
-	drive_distance(BACK_FROM_ALLIANCE_GOAL_IN, chained(85.0));
+	drive_claw_first(BACK_FROM_ALLIANCE_GOAL_IN, chained(85.0));
 
 	// Pin #1 -> Short Neutral Goal
 	turn_relative(TURN_TO_QUADRANT_PIN_DEG * side_sign);
@@ -231,18 +259,18 @@ void auton_awp_two_goal_split(double side_sign) {
 	// drive parallel to its first approach and pass ~14 in beside the Goal.)
 	const Pose short_goal = get_pose();
 	place_pin();
-	drive_distance(BACK_FROM_SHORT_GOAL_IN, chained(80.0));
+	drive_claw_first(BACK_FROM_SHORT_GOAL_IN, chained(80.0));
 
 	// Pin #2 -> stack on the Short Neutral Goal
 	turn_relative(TURN_TO_SECOND_PIN_DEG * side_sign);
 	grab_pin(TO_SECOND_PIN_IN, 75.0);
-	turn_to_point(short_goal.x, short_goal.y);
+	turn_to_point(short_goal.x, short_goal.y, true);  // claw (back) toward the Goal
 	const Pose here = get_pose();
 	approach_goal(std::hypot(short_goal.x - here.x, short_goal.y - here.y), 80.0);  // lowers near the Goal
 	place_pin();
 
 	// Back clear of the Goal and the Field Perimeter (<SC8>)
-	drive_distance(CLEAR_PERIMETER_IN, power(80.0));
+	drive_claw_first(CLEAR_PERIMETER_IN, power(80.0));
 }
 
 // Routine 6: 60 s Programming Skills. Quadrant 1, then quadrant 2, then park in
@@ -252,19 +280,18 @@ void auton_skills() {
 
 	if (elapsed_ms() < SKILLS_PARK_DEADLINE_MS - 8000) {
 		turn_relative(-90.0);
-		drive_distance(48.0, power(90.0));
+		drive_claw_first(48.0, power(90.0));
 		grab_pin(18.0, 80.0);
 		turn_relative(90.0);
 		approach_goal(16.0, 80.0);
 		place_pin();
-		drive_distance(-10.0, chained(80.0));
+		drive_claw_first(-10.0, chained(80.0));
 	}
 
 	// Pins touching the robot at the end score 0: make sure nothing is held.
 	set_claw(false);
-	control_intake(0);
 	turn_relative(-135.0);
-	drive_distance(34.0, power(90.0));
+	drive_claw_first(34.0, power(90.0));
 }
 
 }  // namespace
@@ -295,7 +322,6 @@ std::uint32_t run_auton_routine(int index) {
 	}
 
 	stop_drive();
-	control_intake(0);
 	const std::uint32_t t = elapsed_ms();
 	std::printf("[auton] %s finished in %lu ms\n", AUTON_NAMES[(index >= 0 && index < NUM_AUTONS) ? index : 0],
 	            static_cast<unsigned long>(t));

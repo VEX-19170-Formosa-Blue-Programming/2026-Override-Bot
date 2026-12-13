@@ -98,7 +98,6 @@ pros::Motor support_left(-2);
 pros::Motor support_right(12);
 
 pros::MotorGroup lift({-18,6});
-pros::Motor intake(9);
 pros::Motor claw_Motor(17);
 // pros::MotorGroup left_main_mg({1, 10},pros::v5::MotorGears::blue);
 // pros::MotorGroup right_main_mg({-11, -20},pros::v5::MotorGears::blue);

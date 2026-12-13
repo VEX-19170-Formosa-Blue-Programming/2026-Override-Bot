@@ -80,7 +80,6 @@ extern pros::Motor claw_Motor;
 extern pros::Motor support_left;
 extern pros::Motor support_right;
 
-extern pros::Motor intake;
 extern pros::MotorGroup left_main_mg;
 extern pros::MotorGroup right_main_mg;
 

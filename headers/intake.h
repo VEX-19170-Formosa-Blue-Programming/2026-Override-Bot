@@ -3,8 +3,8 @@
 #include "main.h"
 #include <cstdint>
 
-// Intake
-void control_intake(int power);
+// The floor intake roller was removed (it did not work on the robot): Pins are
+// handled by the claw alone.
 
 // Lift initialization (lift must be physically down)
 bool initialize_lift();

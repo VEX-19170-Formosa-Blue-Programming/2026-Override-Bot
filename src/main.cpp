@@ -108,7 +108,6 @@ void initialize() {
 
 void disabled() {
 	stop_drive();
-	control_intake(0);
 	stop_lift();
 }
 
@@ -191,10 +190,9 @@ void opcontrol() {
 
 		// Handle controller connection status
 		if (!master.is_connected()) {
-			// Stop everything, not just the drive: the last intake/lift command would
+			// Stop everything, not just the drive: the last lift command would
 			// otherwise keep running until the radio link comes back.
 			stop_drive();
-			control_intake(0);
 			control_lift(0);
 			pros::delay(20);
 			continue;
@@ -214,9 +212,6 @@ void opcontrol() {
 		int turn = master.get_analog(ANALOG_RIGHT_X);
 		arcade_drive_offset(dir, turn, turbo_boost ? ROBOT_SPEED : ROBOT_SPEED * 0.75f);
 
-		const int intake_power = master.get_digital(DIGITAL_X) ? 127 :
-			master.get_digital(DIGITAL_B) ? -127 : 0;
-
 		const int lift_power = master.get_digital(DIGITAL_R1) ? 127 :
 			master.get_digital(DIGITAL_L1) ? -127 : 0;
 
@@ -226,7 +221,6 @@ void opcontrol() {
 
 		const bool lower_arm = master.get_digital_new_press(DIGITAL_L2);
 
-		control_intake(intake_power);
 		control_lift(lift_power, lower_arm);
 
 		// The controller accepts one print per ~50 ms and silently drops the rest, so
