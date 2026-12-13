@@ -116,7 +116,10 @@ namespace AutonTuning {
 	// Perimeter, claw facing out into the field, Preload Pin gripped, claw closed.
 	// MEASURE WALL_TO_GOAL_IN on the field: with the robot in that start position,
 	// the floor distance from the Pin in the claw to the centre of the Goal.
-	constexpr double WALL_TO_GOAL_IN            = 24.0;  // PLACEHOLDER: measure and replace
+	// 22 in = the Alliance Goal distance the team's earlier auton used (TO_ALLIANCE_GOAL_IN,
+	// c1b3d60 / 7102c1c). It was set for a starting tile, not this wall start: treat it
+	// as a starting point and check it on the field (practice: hold A for 1 s).
+	constexpr double WALL_TO_GOAL_IN            = 22.0;
 	constexpr double WALL_GOAL_POWER            = 60.0;  // moderate: accuracy over speed
 	constexpr double WALL_BACK_OFF_IN           = 8.0;   // pull this far back toward the wall after scoring
 	constexpr int    WALL_SQUARE_POWER          = 30;    // gentle push into the wall to square up
