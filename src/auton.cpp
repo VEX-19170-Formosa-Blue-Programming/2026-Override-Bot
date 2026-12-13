@@ -236,8 +236,9 @@ void auton_awp_two_goal_split(double side_sign) {
 	// Pin #2 -> stack on the Short Neutral Goal
 	turn_relative(TURN_TO_SECOND_PIN_DEG * side_sign);
 	grab_pin(TO_SECOND_PIN_IN, 75.0);
-	lift_set_target(LIFT_PLACE_DEG);  // arm drops to release height during the turn + drive
-	drive_to_point(short_goal.x, short_goal.y, false, power(80.0));
+	turn_to_point(short_goal.x, short_goal.y);
+	const Pose here = get_pose();
+	approach_goal(std::hypot(short_goal.x - here.x, short_goal.y - here.y), 80.0);  // lowers near the Goal
 	place_pin();
 
 	// Back clear of the Goal and the Field Perimeter (<SC8>)
