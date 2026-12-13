@@ -31,8 +31,8 @@ extern const float DRIVE_PID_INTEGRAL_ZONE_INCHES = 3.0f;  // Integral only buil
 extern const float DRIVE_MIN_POWER = 8.0f;        // Static-friction floor: below this the robot cannot creep the last half inch
 extern const float DRIVE_SLEW_PER_10MS = 10.0f;   // Max power increase per 10 ms (0 -> 100 in 0.1 s). Stops wheel slip at launch
 extern const std::uint32_t DRIVE_PID_TIMEOUT_MS = 3500;  // Hard cap for any single drive
-extern const std::uint32_t DRIVE_TIMEOUT_BASE_MS = 600;  // Per-drive timeout = base + inches * per-inch (capped above)
-extern const float DRIVE_TIMEOUT_MS_PER_INCH = 35.0f;
+extern const std::uint32_t DRIVE_TIMEOUT_BASE_MS = 700;  // Per-drive timeout = base + inches * per-inch (capped above)
+extern const float DRIVE_TIMEOUT_MS_PER_INCH = 45.0f;
 extern const std::uint32_t DRIVE_PID_SETTLE_TIME_MS = 50;
 
 // Heading-hold PID while driving straight (fights drift using IMU)
@@ -49,8 +49,8 @@ extern const float TURN_PID_MAX_INTEGRAL_OUTPUT = 15.0f;
 extern const float TURN_PID_INTEGRAL_ZONE_DEGREES = 5.0f;
 extern const float TURN_MIN_POWER = 10.0f;        // Static-friction floor so turns never stall 2-3 deg short
 extern const std::uint32_t TURN_PID_TIMEOUT_MS = 1800;   // Hard cap for any single turn
-extern const std::uint32_t TURN_TIMEOUT_BASE_MS = 500;   // Per-turn timeout = base + degrees * per-degree (capped above)
-extern const float TURN_TIMEOUT_MS_PER_DEGREE = 8.0f;
+extern const std::uint32_t TURN_TIMEOUT_BASE_MS = 600;   // Per-turn timeout = base + degrees * per-degree (capped above)
+extern const float TURN_TIMEOUT_MS_PER_DEGREE = 9.0f;
 extern const std::uint32_t TURN_PID_SETTLE_TIME_MS = 100;
 
 // Stall detection (ends a motion that has stopped moving, after the launch period)

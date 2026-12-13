@@ -89,12 +89,7 @@ bool initialize_lift() {
 	stop_lift();
 	lift_initialized = false;
 
-	if (lift_rotation.set_position(0) != 1) return false;  // establish the ground reference
-	pros::delay(20);
-
-	const double position = get_lift_position();
-	lift_initialized = std::isfinite(position) && std::fabs(position) <= LIFT_TOLERANCE;
-
+	// Started before any check, so a later re-init still has a running controller.
 	static bool task_started = false;
 	if (!task_started) {
 		task_started = true;
@@ -105,6 +100,12 @@ bool initialize_lift() {
 			}
 		}, "lift");
 	}
+
+	if (lift_rotation.set_position(0) != 1) return false;  // establish the ground reference
+	pros::delay(20);
+
+	const double position = get_lift_position();
+	lift_initialized = std::isfinite(position) && std::fabs(position) <= LIFT_TOLERANCE;
 	return lift_initialized;
 }
 
@@ -251,6 +252,10 @@ void lift_step_locked() {
 
 bool lift_at_target() {
 	return at_target;
+}
+
+bool lift_moving() {
+	return auto_active;
 }
 
 bool lift_wait(std::uint32_t timeout_ms) {

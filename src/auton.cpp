@@ -22,6 +22,7 @@
 #include "globals.h"
 #include "intake.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -68,6 +69,7 @@ namespace AutonTuning {
 	constexpr double LIFT_PLACE_DEG             = 12.0;  // height the Pin is released at
 	constexpr double LIFT_CARRY_DEG             = 45.0;  // travel height with a Pin
 	constexpr double LIFT_CLEAR_DEG             = 25.0;  // claw is off the Pin above this: safe to back away
+	constexpr double LOWER_BEFORE_GOAL_IN       = 4.0;   // start lowering this far before the Goal (0 = lower on arrival)
 
 	// Manipulator timings
 	constexpr std::uint32_t INTAKE_SPIN_MS      = 450;
@@ -95,7 +97,9 @@ void wait_lift_above(double deg, std::uint32_t timeout_ms) {
 	const std::uint32_t start = pros::millis();
 	while (pros::millis() - start < timeout_ms) {
 		const double p = get_lift_position();
-		if (!std::isfinite(p) || p >= deg) return;
+		// Done, sensor gone, or the move already ended (failed / unconfigured lift):
+		// nothing more will happen, so do not burn the timeout.
+		if (!std::isfinite(p) || p >= deg || !lift_moving()) return;
 		pros::delay(10);
 	}
 }
@@ -144,9 +148,13 @@ void grab_pin(double drive_in, double max_power = 75.0) {
 }
 
 // Drive to a Goal; the arm moves to release height on the way.
+// Drive to a Goal at carry height and start lowering to release height only in the
+// last few inches, so the Pin cannot catch the Goal's rim on the way in.
 void approach_goal(double drive_in, double max_power) {
-	lift_set_target(LIFT_PLACE_DEG);
-	drive_distance(drive_in, power(max_power));
+	MotionOptions o = power(max_power);
+	o.trigger_at = std::max(0.0, std::fabs(drive_in) - LOWER_BEFORE_GOAL_IN);
+	o.on_trigger = [] { lift_set_target(LIFT_PLACE_DEG); };
+	drive_distance(drive_in, o);
 }
 
 // Push the Toggle over, then back off so neither the Toggle (<SC4>) nor the

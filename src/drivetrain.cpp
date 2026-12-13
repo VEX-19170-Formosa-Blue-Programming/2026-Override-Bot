@@ -23,6 +23,7 @@ constexpr std::uint32_t LOOP_MS = 10;
 constexpr std::uint32_t STALL_GRACE_MS = 300;  // ignore stall checks while the robot launches
 constexpr std::uint32_t DRIVE_HEADING_ONLY_LIMIT_MS = 250;  // max time spent fixing heading after distance is done
 constexpr double RAD_PER_DEG = M_PI / 180.0;
+constexpr double IMU_JUMP_DEGREES = 45.0;  // the robot cannot turn this far in one ~10 ms sample
 
 // ---------------------------------------
 // SHARED STATE
@@ -32,7 +33,9 @@ Pose pose;                     // guarded by pose_mutex
 double prev_left_in = NAN;     // odometry-task private
 double prev_right_in = NAN;
 double prev_heading = NAN;
+pros::Mutex imu_mutex;         // guards heading_offset and last_rot (lock order: pose_mutex, then imu_mutex)
 double heading_offset = 0.0;   // field heading = imu rotation * scale + offset
+double last_rot = NAN;         // last raw IMU rotation, to spot an IMU reboot
 double target_heading = 0.0;   // the heading straight drives hold
 double last_forward = 0.0;     // last forward command, so slew carries across chained motions
 
@@ -55,13 +58,31 @@ double side_inches(pros::MotorGroup &group) {
 	return count > 0 ? motor_degrees_to_inches(sum / count) : NAN;
 }
 
-double average_drive_inches() {
-	// Only the 11W main motors: the 5.5W support motors have different internal gearing.
-	const double l = side_inches(left_main_mg);
-	const double r = side_inches(right_main_mg);
-	if (std::isfinite(l) && std::isfinite(r)) return (l + r) / 2.0;
-	if (std::isfinite(l)) return l;
-	return r;  // NAN if both sides are gone
+// Only the 11W main motors: the 5.5W support motors have different internal gearing.
+// Each side is compared with ITS OWN earlier reading. Left and right totals drift
+// apart with every turn, so swapping one side's absolute value for the other's
+// would make the distance jump by inches.
+struct SideReading {
+	double left, right;
+};
+
+SideReading read_sides() {
+	return {side_inches(left_main_mg), side_inches(right_main_mg)};
+}
+
+// Average travel since `start`, using only sides valid both then and now.
+double travel_since(const SideReading &start, const SideReading &now) {
+	double sum = 0.0;
+	int count = 0;
+	if (std::isfinite(start.left) && std::isfinite(now.left)) {
+		sum += now.left - start.left;
+		++count;
+	}
+	if (std::isfinite(start.right) && std::isfinite(now.right)) {
+		sum += now.right - start.right;
+		++count;
+	}
+	return count > 0 ? sum / count : NAN;
 }
 
 double wrap_angle_180(double angle_deg) {
@@ -71,11 +92,21 @@ double wrap_angle_180(double angle_deg) {
 }
 
 // Continuous field heading (degrees, clockwise positive).
+// If the IMU reboots mid-match (static), its rotation restarts near 0. A jump far
+// bigger than the robot can turn in one sample is treated as that, and the offset
+// is re-anchored so the heading stays continuous instead of causing a huge spin.
 double read_heading() {
 	if (imu_sensor.is_calibrating()) return NAN;
 	const double rot = imu_sensor.get_rotation();
 	if (!std::isfinite(rot) || rot == PROS_ERR_F) return NAN;
-	return rot * IMU_SCALE + heading_offset;
+	imu_mutex.take();
+	if (std::isfinite(last_rot) && std::fabs(rot - last_rot) > IMU_JUMP_DEGREES) {
+		heading_offset += (last_rot - rot) * IMU_SCALE;
+	}
+	last_rot = rot;
+	const double h = rot * IMU_SCALE + heading_offset;
+	imu_mutex.give();
+	return h;
 }
 
 struct Pid {
@@ -238,35 +269,31 @@ bool turn_to_continuous(double target, double default_power, const MotionOptions
 // =======================================
 
 void odom_step() {
-	const double l = side_inches(left_main_mg);
-	const double r = side_inches(right_main_mg);
+	const SideReading now = read_sides();
 
-	// Held for the whole update: set_pose() changes heading_offset and prev_heading,
-	// and must not land between reading the heading and using it.
+	// Held for the whole update: set_pose() changes the heading frame and must not
+	// land between reading the heading and using it.
 	pose_mutex.take();
 	const double h = read_heading();
-
-	// Fall back to the other side if one side lost every encoder.
-	const double left = std::isfinite(l) ? l : r;
-	const double right = std::isfinite(r) ? r : l;
-	if (!std::isfinite(h) || !std::isfinite(left) || !std::isfinite(right)) {
+	if (!std::isfinite(h)) {
 		pose_mutex.give();
 		return;
 	}
 
-	if (!std::isfinite(prev_left_in)) {
-		prev_left_in = left;
-		prev_right_in = right;
-		prev_heading = h;
-		pose_mutex.give();
-		return;
-	}
+	// Per-side deltas. A side that just dropped out (or came back) gives no delta
+	// this step; the surviving side's delta stands in for it.
+	const double dl = (std::isfinite(now.left) && std::isfinite(prev_left_in)) ? now.left - prev_left_in : NAN;
+	const double dr = (std::isfinite(now.right) && std::isfinite(prev_right_in)) ? now.right - prev_right_in : NAN;
+	prev_left_in = now.left;    // NAN re-seeds the side on its next valid reading
+	prev_right_in = now.right;
 
-	const double d_center = ((left - prev_left_in) + (right - prev_right_in)) / 2.0;
+	double d_center = 0.0;
+	if (std::isfinite(dl) && std::isfinite(dr)) d_center = (dl + dr) / 2.0;
+	else if (std::isfinite(dl)) d_center = dl;
+	else if (std::isfinite(dr)) d_center = dr;
+
 	// Use the average heading over the step (second-order accurate on arcs).
-	const double mid_heading = (h + prev_heading) / 2.0 * RAD_PER_DEG;
-	prev_left_in = left;
-	prev_right_in = right;
+	const double mid_heading = (std::isfinite(prev_heading) ? (h + prev_heading) / 2.0 : h) * RAD_PER_DEG;
 	prev_heading = h;
 
 	pose.x += d_center * std::sin(mid_heading);
@@ -291,7 +318,10 @@ void set_pose(double x, double y, double heading_deg) {
 	pose_mutex.take();
 	const double rot = imu_sensor.get_rotation();
 	if (std::isfinite(rot) && rot != PROS_ERR_F) {
+		imu_mutex.take();
 		heading_offset = heading_deg - rot * IMU_SCALE;
+		last_rot = rot;
+		imu_mutex.give();
 	}
 	pose.x = x;
 	pose.y = y;
@@ -302,9 +332,11 @@ void set_pose(double x, double y, double heading_deg) {
 }
 
 Pose get_pose() {
-	pose_mutex.take();
+	// Bounded wait: if a task was killed while holding the mutex (disable mid-update),
+	// still return a pose instead of freezing opcontrol.
+	const bool locked = pose_mutex.take(5);
 	const Pose copy = pose;
-	pose_mutex.give();
+	if (locked) pose_mutex.give();
 	return copy;
 }
 
@@ -401,11 +433,11 @@ bool turn_to_point(double x, double y, bool reverse, const MotionOptions &opts) 
 
 bool drive_distance(double inches, const MotionOptions &opts) {
 	const double max_power_in = opts.max_power > 0.0 ? opts.max_power : DRIVE_PID_MAX_POWER;
-	const double start_pos = average_drive_inches();
+	const SideReading start_sides = read_sides();
 	const double hold_heading = target_heading;
 
 	if (!std::isfinite(inches) || !std::isfinite(max_power_in) ||
-	    !std::isfinite(start_pos) || !std::isfinite(read_heading())) {
+	    !std::isfinite(travel_since(start_sides, start_sides)) || !std::isfinite(read_heading())) {
 		stop_drive();
 		return false;
 	}
@@ -434,14 +466,13 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 		const double dt = std::max((now - previous_time) / 1000.0, 0.001);
 		previous_time = now;
 
-		const double raw = average_drive_inches();
+		const double position = travel_since(start_sides, read_sides());
 		const double heading = read_heading();
-		if (!std::isfinite(raw) || !std::isfinite(heading)) {
+		if (!std::isfinite(position) || !std::isfinite(heading)) {
 			stop_drive();
 			return false;
 		}
 
-		const double position = raw - start_pos;
 		const double error = inches - position;
 		const double heading_error = hold_heading - heading;
 		speed_window.update(now, position);
@@ -525,7 +556,9 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 		                static_cast<int>(std::lround(right_power)));
 
 		// Stall: pushing but not moving (wall, Goal, another robot).
-		if (now - start_time > STALL_GRACE_MS && !distance_settled &&
+		// Not counted in the final creep near the target, so it cannot cut accuracy.
+		if (now - start_time > STALL_GRACE_MS &&
+		    std::fabs(error) > 2.0 * DRIVE_TOLERANCE_INCHES &&
 		    speed_window.speed < STALL_SPEED_INCHES_PER_SEC) {
 			if (!stalling) {
 				stalled_since = now;
