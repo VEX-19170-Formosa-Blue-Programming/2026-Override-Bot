@@ -23,6 +23,14 @@ extern const float IMU_SCALE = 1.0f;
 
 // Joystick values with magnitude at or below this are treated as zero (stops drift/creep).
 extern const int DRIVER_DEADBAND = 5;
+// Driver stick curves (0 = linear, 1 = full cubic). Higher = finer control near center;
+// full stick is always full power. Tune with the driver.
+extern const float DRIVER_FORWARD_EXPO = 0.3f;
+extern const float DRIVER_TURN_EXPO = 0.5f;
+// Full right stick turns at this fraction of full power (a 600 RPM base spins too fast to aim at 1.0).
+extern const float DRIVER_TURN_SCALE = 0.85f;
+// Drive speed when turbo is toggled off with Y.
+extern const float DRIVER_PRECISION_SPEED = 0.75f;
 
 // Linear drive PID (error is in INCHES, output is motor power -127..127)
 extern const float DRIVE_PID_KP = 8.0f;
@@ -73,6 +81,11 @@ extern const float LIFT_MIN_POWER = 12.0f;  // Floor so the arm cannot hang just
 
 // Lift motor power limits
 extern const int LIFT_MANUAL_POWER = 127;
+// Manual lowering (L1): below this arm angle the allowed power ramps down linearly to
+// LIFT_MANUAL_SLOW_POWER at the ground, and the arm stops at the ground instead of grinding the motors into the hard stop.
+// Only when the rotation sensor is calibrated; without it the driver has full power.
+extern const float LIFT_MANUAL_SLOW_ZONE_DEGREES = 35.0f;
+extern const int LIFT_MANUAL_SLOW_POWER = 25;
 extern const int LIFT_AUTON_MAX_POWER = 60;
 
 // ---------------------------------------
