@@ -116,7 +116,9 @@ namespace AutonTuning {
 	// Perimeter, claw facing out into the field, Preload Pin gripped, claw closed.
 	// MEASURE WALL_TO_GOAL_IN on the field: with the robot in that start position,
 	// the floor distance from the Pin in the claw to the centre of the Goal.
-	constexpr double WALL_TO_GOAL_IN            = 24.0;  // PLACEHOLDER: measure and replace
+	// 22 in = TO_ALLIANCE_GOAL_IN, the team's tested wall-to-Alliance-Goal drive (same
+	// robot length either way round). Re-measure if the Pin lands short or long.
+	constexpr double WALL_TO_GOAL_IN            = 22.0;
 	constexpr double WALL_GOAL_POWER            = 60.0;  // moderate: accuracy over speed
 	constexpr double WALL_BACK_OFF_IN           = 8.0;   // pull this far back toward the wall after scoring
 	constexpr int    WALL_SQUARE_POWER          = 30;    // gentle push into the wall to square up

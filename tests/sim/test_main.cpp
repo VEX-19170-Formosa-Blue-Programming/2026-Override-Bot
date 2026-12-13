@@ -227,7 +227,8 @@ void test_fixed_routine() {
 }
 
 // Routine 8 (Wall Preload) is a straight line: it must end square to where it zeroed
-// at the wall, the scoring distance minus the back-off out, even with mismatched sides.
+// at the wall, the scoring distance minus the back-off out (22 - 8 = 14 in, claw-first
+// is -y), even with mismatched sides. Update -14.0 if WALL_TO_GOAL_IN changes.
 // (The sim has no wall, so the squaring push itself is not modelled.)
 void test_wall_preload() {
 	std::printf("\n8c. wall preload (routine 8)\n");
@@ -239,7 +240,7 @@ void test_wall_preload() {
 		const Pose p = get_pose();  // relative to the zero taken after the wall push
 		char name[64];
 		std::snprintf(name, sizeof name, "wall preload straight (left gain %.2f)", gain);
-		expect(std::fabs(p.x) < 0.5 && std::fabs(p.heading) < 1.5 && std::fabs(p.y - -16.0) < 1.0 && t < 15000, name,
+		expect(std::fabs(p.x) < 0.5 && std::fabs(p.heading) < 1.5 && std::fabs(p.y - -14.0) < 1.0 && t < 15000, name,
 		       "end (%.2f,%.2f) h %.2f, %u ms", p.x, p.y, p.heading, t);
 	}
 }
