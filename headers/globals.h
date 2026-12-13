@@ -11,6 +11,7 @@
 extern const float ROBOT_SPEED;
 extern const float WHEEL_DIAMETER_INCHES;
 extern const float DRIVE_GEAR_RATIO;
+extern const float DRIVE_TRACK_WIDTH_INCHES;
 extern const float DRIVE_TOLERANCE_INCHES;
 extern const float TURN_TOLERANCE_DEGREES;
 extern const float IMU_SCALE;
@@ -58,6 +59,7 @@ extern const float ARM_GROUND_POSITION_DEGREES;
 extern const float ARM_UPPER_POSITION_DEGREES;
 
 extern const float LIFT_KP;
+extern const float LIFT_KG;
 extern const float LIFT_MIN_POWER;
 extern const int LIFT_MANUAL_POWER;
 extern const int LIFT_AUTON_MAX_POWER;

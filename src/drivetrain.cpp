@@ -5,8 +5,11 @@
  *  - The robot keeps one TARGET heading. Turns move it, straight drives hold it.
  *    A turn that finishes 1 deg short therefore does not make every later drive
  *    1 deg off: the next drive steers back onto the intended line.
- *  - Encoders are never tared during a motion. Every motion measures progress from
- *    its own starting reading, so the odometry task always sees smooth deltas.
+ *  - The odometry task is the ONLY reader of the drive encoders and the IMU. It
+ *    publishes per-side distance totals and one fused heading; motions read those.
+ *    That one place handles every sensor fault: an unplugged or reconnecting motor,
+ *    a whole side lost, an IMU dropout or reboot (encoder heading fills the gap,
+ *    then the IMU is re-anchored so the heading never jumps).
  *  - Every motion ends on whichever comes first: settled, chained exit, stalled,
  *    or a timeout scaled to how far it has to go.
  * */
@@ -14,6 +17,7 @@
 #include "drivetrain.h"
 #include "globals.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <vector>
 
@@ -24,65 +28,119 @@ constexpr std::uint32_t STALL_GRACE_MS = 300;  // ignore stall checks while the 
 constexpr std::uint32_t DRIVE_HEADING_ONLY_LIMIT_MS = 250;  // max time spent fixing heading after distance is done
 constexpr double RAD_PER_DEG = M_PI / 180.0;
 constexpr double IMU_JUMP_DEGREES = 45.0;  // the robot cannot turn this far in one ~10 ms sample
+constexpr double MAX_MOTOR_DEG_PER_SAMPLE = 90.0;  // blue motor max is ~36 deg per 10 ms
 
 // ---------------------------------------
 // SHARED STATE
+// No task ever WAITS on a lock here. PROS deletes the autonomous/opcontrol task
+// at every mode change, and a mutex held by a deleted task is never released.
+// Instead the odometry task is the only writer and publishes a snapshot with a
+// sequence counter (seqlock); readers retry if they caught it mid-write.
 // ---------------------------------------
-pros::Mutex pose_mutex;
-Pose pose;                     // guarded by pose_mutex
-double prev_left_in = NAN;     // odometry-task private
-double prev_right_in = NAN;
-double prev_heading = NAN;
-pros::Mutex imu_mutex;         // guards heading_offset and last_rot (lock order: pose_mutex, then imu_mutex)
-double heading_offset = 0.0;   // field heading = imu rotation * scale + offset
-double last_rot = NAN;         // last raw IMU rotation, to spot an IMU reboot
+struct Snapshot {
+	Pose pose;
+	double total_left_in = 0.0;   // per-side travel totals
+	double total_right_in = 0.0;
+	bool sides_valid = false;     // false when both sides lost every encoder
+	bool pose_valid = false;      // false until the first good heading
+};
+Snapshot published;                       // written only by the odometry task
+std::atomic<std::uint32_t> snapshot_seq{0};  // odd while a write is in progress
+
+// set_pose() request, applied by the odometry task
+std::atomic<bool> pose_request_pending{false};
+Pose pose_request;
+
+// Odometry-task private
+Snapshot odom;                 // working copy
+double heading_offset = 0.0;   // IMU frame -> field frame: heading = rot * scale + offset
+bool rebase_pending = true;    // next good IMU sample re-anchors heading_offset to odom.pose.heading
+bool imu_was_lost = true;
+std::vector<double> prev_motor_left, prev_motor_right;
+
+// Main-task private
 double target_heading = 0.0;   // the heading straight drives hold
 double last_forward = 0.0;     // last forward command, so slew carries across chained motions
+
+void publish(const Snapshot &snap) {
+	snapshot_seq.fetch_add(1);  // odd: write in progress
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	published = snap;
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	snapshot_seq.fetch_add(1);  // even: consistent
+}
+
+Snapshot read_snapshot() {
+	for (int attempt = 0;; ++attempt) {
+		const std::uint32_t before = snapshot_seq.load();
+		if ((before & 1u) == 0u) {
+			std::atomic_thread_fence(std::memory_order_seq_cst);
+			const Snapshot copy = published;
+			std::atomic_thread_fence(std::memory_order_seq_cst);
+			if (snapshot_seq.load() == before) return copy;
+		}
+		if (attempt > 3) pros::delay(1);  // let the writer finish
+	}
+}
 
 double motor_degrees_to_inches(double motor_degrees) {
 	return (motor_degrees / (360.0 * DRIVE_GEAR_RATIO)) * (M_PI * WHEEL_DIAMETER_INCHES);
 }
 
-// Average of every motor on one side. A motor that is unplugged (reading is not
-// finite) is skipped, so one bad cable no longer kills the whole autonomous.
-double side_inches(pros::MotorGroup &group) {
+// Travel of one side since the last sample, from per-motor changes. A motor that
+// is unplugged is skipped; one that reconnects (its encoder restarts at 0) gives an
+// impossible jump that is rejected and simply re-seeds. Returns NAN if no motor on
+// the side can be read.
+double side_delta_inches(pros::MotorGroup &group, std::vector<double> &prev) {
 	const std::vector<double> positions = group.get_position_all();
+	if (prev.size() != positions.size()) prev.assign(positions.size(), NAN);
 	double sum = 0.0;
 	int count = 0;
-	for (const double p : positions) {
-		if (std::isfinite(p) && p != PROS_ERR_F) {
-			sum += p;
-			++count;
+	bool any_valid = false;
+	for (std::size_t i = 0; i < positions.size(); ++i) {
+		const double p = positions[i];
+		const bool valid = std::isfinite(p) && p != PROS_ERR_F;
+		if (valid) {
+			any_valid = true;
+			if (std::isfinite(prev[i]) && std::fabs(p - prev[i]) <= MAX_MOTOR_DEG_PER_SAMPLE) {
+				sum += p - prev[i];
+				++count;
+			}
 		}
+		prev[i] = valid ? p : NAN;
 	}
-	return count > 0 ? motor_degrees_to_inches(sum / count) : NAN;
+	if (!any_valid) return NAN;
+	return count > 0 ? motor_degrees_to_inches(sum / count) : 0.0;
 }
 
-// Only the 11W main motors: the 5.5W support motors have different internal gearing.
-// Each side is compared with ITS OWN earlier reading. Left and right totals drift
-// apart with every turn, so swapping one side's absolute value for the other's
-// would make the distance jump by inches.
+// Raw IMU heading in the field frame, or NAN when the IMU is unusable.
+// Odometry task only (heading_offset is its private state).
+double imu_heading() {
+	if (imu_sensor.is_calibrating()) return NAN;
+	const double rot = imu_sensor.get_rotation();
+	if (!std::isfinite(rot) || rot == PROS_ERR_F) return NAN;
+	return rot * IMU_SCALE + heading_offset;
+}
+
 struct SideReading {
 	double left, right;
 };
 
 SideReading read_sides() {
-	return {side_inches(left_main_mg), side_inches(right_main_mg)};
+	const Snapshot snap = read_snapshot();
+	return snap.sides_valid ? SideReading{snap.total_left_in, snap.total_right_in}
+	                        : SideReading{NAN, NAN};
 }
 
-// Average travel since `start`, using only sides valid both then and now.
 double travel_since(const SideReading &start, const SideReading &now) {
-	double sum = 0.0;
-	int count = 0;
-	if (std::isfinite(start.left) && std::isfinite(now.left)) {
-		sum += now.left - start.left;
-		++count;
-	}
-	if (std::isfinite(start.right) && std::isfinite(now.right)) {
-		sum += now.right - start.right;
-		++count;
-	}
-	return count > 0 ? sum / count : NAN;
+	if (!std::isfinite(start.left) || !std::isfinite(now.left)) return NAN;
+	return ((now.left - start.left) + (now.right - start.right)) / 2.0;
+}
+
+// Fused heading published by the odometry task (NAN if nothing usable).
+double current_heading() {
+	const Snapshot snap = read_snapshot();
+	return snap.pose_valid ? snap.pose.heading : NAN;
 }
 
 double wrap_angle_180(double angle_deg) {
@@ -92,27 +150,12 @@ double wrap_angle_180(double angle_deg) {
 }
 
 // Continuous field heading (degrees, clockwise positive).
-// If the IMU reboots mid-match (static), its rotation restarts near 0. A jump far
-// bigger than the robot can turn in one sample is treated as that, and the offset
-// is re-anchored so the heading stays continuous instead of causing a huge spin.
-double read_heading() {
-	if (imu_sensor.is_calibrating()) return NAN;
-	const double rot = imu_sensor.get_rotation();
-	if (!std::isfinite(rot) || rot == PROS_ERR_F) return NAN;
-	imu_mutex.take();
-	if (std::isfinite(last_rot) && std::fabs(rot - last_rot) > IMU_JUMP_DEGREES) {
-		heading_offset += (last_rot - rot) * IMU_SCALE;
-	}
-	last_rot = rot;
-	const double h = rot * IMU_SCALE + heading_offset;
-	imu_mutex.give();
-	return h;
-}
 
 struct Pid {
 	double kp, ki, kd, max_integral_output, integral_zone;
 	double integral = 0.0;
 	double previous_error;
+	double filtered_derivative = 0.0;
 
 	Pid(double kp_, double ki_, double kd_, double max_i_out, double izone, double first_error)
 		: kp(kp_), ki(ki_), kd(kd_), max_integral_output(max_i_out), integral_zone(izone),
@@ -128,9 +171,11 @@ struct Pid {
 			const double max_integral = max_integral_output / std::fabs(ki);
 			integral = std::clamp(integral + error * dt, -max_integral, max_integral);
 		}
-		const double derivative = (error - previous_error) / dt;
+		// Sensors update every ~10 ms like this loop, so raw differences alternate
+		// between 0 and double; a light low-pass removes that chatter.
+		filtered_derivative = 0.5 * filtered_derivative + 0.5 * (error - previous_error) / dt;
 		previous_error = error;
-		return kp * error + ki * integral + kd * derivative;
+		return kp * error + ki * integral + kd * filtered_derivative;
 	}
 };
 
@@ -184,9 +229,11 @@ void flush_trigger(const MotionOptions &opts, bool &fired) {
 bool turn_to_continuous(double target, double default_power, const MotionOptions &opts) {
 	target_heading = target;  // even if the turn fails, later drives aim at the intended heading
 
-	const double start = read_heading();
+	const double start = current_heading();
+	bool fired = false;
 	if (!std::isfinite(start)) {
 		stop_drive();
+		flush_trigger(opts, fired);
 		return false;
 	}
 
@@ -201,7 +248,7 @@ bool turn_to_continuous(double target, double default_power, const MotionOptions
 	const std::uint32_t start_time = pros::millis();
 	std::uint32_t previous_time = start_time;
 	std::uint32_t settled_since = 0, stalled_since = 0;
-	bool settling = false, stalling = false, fired = false;
+	bool settling = false, stalling = false;
 	SpeedWindow rate_window(start_time, start);
 	last_forward = 0.0;
 
@@ -210,9 +257,10 @@ bool turn_to_continuous(double target, double default_power, const MotionOptions
 		const double dt = std::max((now - previous_time) / 1000.0, 0.001);
 		previous_time = now;
 
-		const double heading = read_heading();
+		const double heading = current_heading();
 		if (!std::isfinite(heading)) {
 			stop_drive();
+			flush_trigger(opts, fired);
 			return false;
 		}
 		const double error = target - heading;
@@ -269,37 +317,56 @@ bool turn_to_continuous(double target, double default_power, const MotionOptions
 // =======================================
 
 void odom_step() {
-	const SideReading now = read_sides();
-
-	// Held for the whole update: set_pose() changes the heading frame and must not
-	// land between reading the heading and using it.
-	pose_mutex.take();
-	const double h = read_heading();
-	if (!std::isfinite(h)) {
-		pose_mutex.give();
-		return;
+	if (pose_request_pending.load(std::memory_order_acquire)) {
+		odom.pose = pose_request;
+		rebase_pending = true;  // re-anchor the IMU to the requested heading
+		pose_request_pending.store(false, std::memory_order_release);
 	}
 
-	// Per-side deltas. A side that just dropped out (or came back) gives no delta
-	// this step; the surviving side's delta stands in for it.
-	const double dl = (std::isfinite(now.left) && std::isfinite(prev_left_in)) ? now.left - prev_left_in : NAN;
-	const double dr = (std::isfinite(now.right) && std::isfinite(prev_right_in)) ? now.right - prev_right_in : NAN;
-	prev_left_in = now.left;    // NAN re-seeds the side on its next valid reading
-	prev_right_in = now.right;
+	double dl = side_delta_inches(left_main_mg, prev_motor_left);
+	double dr = side_delta_inches(right_main_mg, prev_motor_right);
+	const double imu_h = imu_heading();
+	const double prev_h = odom.pose.heading;
 
-	double d_center = 0.0;
-	if (std::isfinite(dl) && std::isfinite(dr)) d_center = (dl + dr) / 2.0;
-	else if (std::isfinite(dl)) d_center = dl;
-	else if (std::isfinite(dr)) d_center = dr;
+	// Heading change this step: from the IMU, or from the wheels while it is out.
+	double h;
+	if (std::isfinite(imu_h)) {
+		if (rebase_pending || imu_was_lost || std::fabs(imu_h - prev_h) > IMU_JUMP_DEGREES) {
+			// set_pose(), first sample, IMU back after a dropout/reboot (any size), or an
+			// impossible jump: re-anchor the IMU so it continues from the current heading.
+			heading_offset += prev_h - imu_h;
+			h = prev_h;
+			rebase_pending = false;
+		} else {
+			h = imu_h;
+		}
+		imu_was_lost = false;
+		odom.pose_valid = true;
+	} else {
+		imu_was_lost = true;
+		h = (odom.pose_valid && std::isfinite(dl) && std::isfinite(dr))
+			? prev_h + (dl - dr) / DRIVE_TRACK_WIDTH_INCHES / RAD_PER_DEG  // clockwise positive
+			: prev_h;
+	}
+	const double dtheta_rad = (h - prev_h) * RAD_PER_DEG;
 
-	// Use the average heading over the step (second-order accurate on arcs).
-	const double mid_heading = (std::isfinite(prev_heading) ? (h + prev_heading) / 2.0 : h) * RAD_PER_DEG;
-	prev_heading = h;
+	// A side with no readable encoder is rebuilt from the other side and the turn:
+	// left - right = track_width * dtheta (clockwise positive).
+	if (!std::isfinite(dl) && std::isfinite(dr)) dl = dr + DRIVE_TRACK_WIDTH_INCHES * dtheta_rad;
+	if (!std::isfinite(dr) && std::isfinite(dl)) dr = dl - DRIVE_TRACK_WIDTH_INCHES * dtheta_rad;
+	odom.sides_valid = std::isfinite(dl) && std::isfinite(dr);
 
-	pose.x += d_center * std::sin(mid_heading);
-	pose.y += d_center * std::cos(mid_heading);
-	pose.heading = h;
-	pose_mutex.give();
+	if (odom.sides_valid) {
+		odom.total_left_in += dl;
+		odom.total_right_in += dr;
+		const double d_center = (dl + dr) / 2.0;
+		// Average heading over the step (second-order accurate on arcs).
+		const double mid = (prev_h + h) / 2.0 * RAD_PER_DEG;
+		odom.pose.x += d_center * std::sin(mid);
+		odom.pose.y += d_center * std::cos(mid);
+	}
+	odom.pose.heading = h;
+	publish(odom);
 }
 
 void start_odometry() {
@@ -314,30 +381,21 @@ void start_odometry() {
 	}, "odometry");
 }
 
+// Handed to the odometry task (the only writer). Waits briefly until it has been
+// applied, so the next motion already sees the new pose. If the IMU cannot be read
+// right now, the heading frame re-anchors on its next good sample.
 void set_pose(double x, double y, double heading_deg) {
-	pose_mutex.take();
-	const double rot = imu_sensor.get_rotation();
-	if (std::isfinite(rot) && rot != PROS_ERR_F) {
-		imu_mutex.take();
-		heading_offset = heading_deg - rot * IMU_SCALE;
-		last_rot = rot;
-		imu_mutex.give();
-	}
-	pose.x = x;
-	pose.y = y;
-	pose.heading = heading_deg;
-	prev_heading = heading_deg;
-	pose_mutex.give();
+	pose_request = Pose{x, y, heading_deg};
+	pose_request_pending.store(true, std::memory_order_release);
 	target_heading = heading_deg;
+	const std::uint32_t start = pros::millis();
+	while (pose_request_pending.load(std::memory_order_acquire) && pros::millis() - start < 50) {
+		pros::delay(1);
+	}
 }
 
 Pose get_pose() {
-	// Bounded wait: if a task was killed while holding the mutex (disable mid-update),
-	// still return a pose instead of freezing opcontrol.
-	const bool locked = pose_mutex.take(5);
-	const Pose copy = pose;
-	if (locked) pose_mutex.give();
-	return copy;
+	return read_snapshot().pose;
 }
 
 double get_target_heading() {
@@ -345,7 +403,7 @@ double get_target_heading() {
 }
 
 void sync_target_heading() {
-	const double h = read_heading();
+	const double h = current_heading();
 	if (std::isfinite(h)) target_heading = h;
 }
 
@@ -393,9 +451,11 @@ void drive_timed(int left_power, int right_power, std::uint32_t duration_ms) {
 // =======================================
 
 bool turn_to_angle(double target_heading_deg, const MotionOptions &opts) {
-	const double current = read_heading();
+	const double current = current_heading();
 	if (!std::isfinite(current)) {
 		stop_drive();
+		bool fired = false;
+		flush_trigger(opts, fired);
 		return false;
 	}
 	// Shortest way round to the requested field heading.
@@ -437,8 +497,10 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 	const double hold_heading = target_heading;
 
 	if (!std::isfinite(inches) || !std::isfinite(max_power_in) ||
-	    !std::isfinite(travel_since(start_sides, start_sides)) || !std::isfinite(read_heading())) {
+	    !std::isfinite(travel_since(start_sides, start_sides)) || !std::isfinite(current_heading())) {
 		stop_drive();
+		bool fired = false;
+		flush_trigger(opts, fired);
 		return false;
 	}
 
@@ -451,6 +513,7 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 	Pid pid(DRIVE_PID_KP, DRIVE_PID_KI, DRIVE_PID_KD, DRIVE_PID_MAX_INTEGRAL_OUTPUT,
 	        DRIVE_PID_INTEGRAL_ZONE_INCHES, inches);
 	double previous_heading_error = 0.0;
+	double heading_derivative = 0.0;
 	bool first_loop = true;
 
 	const std::uint32_t start_time = pros::millis();
@@ -467,9 +530,10 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 		previous_time = now;
 
 		const double position = travel_since(start_sides, read_sides());
-		const double heading = read_heading();
+		const double heading = current_heading();
 		if (!std::isfinite(position) || !std::isfinite(heading)) {
 			stop_drive();
+			flush_trigger(opts, fired);
 			return false;
 		}
 
@@ -523,9 +587,10 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 		if (!distance_settled) {
 			forward = apply_min_power(pid.step(error, dt), DRIVE_MIN_POWER);
 			forward = std::clamp(forward, -power_limit, power_limit);
-			if (std::fabs(forward) > std::fabs(last_forward)) {
-				forward = std::clamp(forward, last_forward - DRIVE_SLEW_PER_10MS,
-				                     last_forward + DRIVE_SLEW_PER_10MS);
+			// Slew from the current command, or from 0 when reversing direction.
+			const double base = forward * last_forward > 0.0 ? last_forward : 0.0;
+			if (std::fabs(forward) > std::fabs(base)) {
+				forward = std::clamp(forward, base - DRIVE_SLEW_PER_10MS, base + DRIVE_SLEW_PER_10MS);
 			}
 		} else {
 			pid.integral = 0.0;
@@ -534,7 +599,8 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 		last_forward = forward;
 
 		// Heading PD (no derivative on the first loop: there is no previous sample yet)
-		const double heading_derivative = first_loop ? 0.0 : (heading_error - previous_heading_error) / dt;
+		heading_derivative = first_loop ? 0.0
+			: 0.5 * heading_derivative + 0.5 * (heading_error - previous_heading_error) / dt;
 		previous_heading_error = heading_error;
 		first_loop = false;
 		const double correction_limit = std::min<double>(HEADING_MAX_CORRECTION, power_limit);
@@ -585,10 +651,12 @@ bool drive_forward_inches(double inches, double max_power) {
 }
 
 bool drive_to_point(double x, double y, bool reverse, const MotionOptions &opts) {
-	MotionOptions turn_opts;
-	turn_opts.max_power = TURN_PID_MAX_POWER;
-	if (!turn_to_point(x, y, reverse, turn_opts)) {
-		// Keep going: a turn that ended a little short is still worth driving.
+	const Pose start = get_pose();
+	// Very close targets: atan2 of a tiny offset is noise, so just drive the distance.
+	if (std::hypot(x - start.x, y - start.y) > 2.0) {
+		MotionOptions turn_opts;
+		turn_opts.max_power = TURN_PID_MAX_POWER;
+		turn_to_point(x, y, reverse, turn_opts);  // a turn that ends a little short is still worth driving
 	}
 	const Pose p = get_pose();
 	const double distance = std::hypot(x - p.x, y - p.y);

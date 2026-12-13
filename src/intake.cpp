@@ -8,37 +8,52 @@
 #include <cstdint>
 
 /*
- * The lift runs in its own background task. Autonomous calls lift_set_target()
- * and keeps driving; the arm gets there in parallel. lift_to_position() is the
- * old blocking call, kept for simple use: it is set_target + wait.
+ * The lift runs in its own background task, which is the ONLY code that drives the
+ * lift motor. Everyone else posts a command through atomics:
+ *   - lift_set_target(): automatic move (autonomous, L2). Non-blocking, so the arm
+ *     moves while the robot drives. lift_wait() blocks until it is done.
+ *   - control_lift(power): manual driver power; overrides any automatic move.
+ * No lock is ever waited on: PROS deletes the autonomous/opcontrol task at each
+ * mode change, and a lock held by a deleted task would freeze the lift for good.
  */
 
 namespace {
 
-// Autonomous lift controller settings
+// Automatic move settings
 constexpr double LIFT_TOLERANCE = 2.0;
 constexpr double LIFT_STALL_ACCEPT_ERROR = 6.0;   // a stalled arm this close counts as "there"
+constexpr double LIFT_RUNAWAY_MARGIN = 8.0;       // outside [-8, top+8]: sensor/motor mismatch, stop
+constexpr int LIFT_BAD_READS_TO_DISABLE = 5;      // consecutive sensor errors before giving up
 constexpr std::uint32_t LIFT_TIMEOUT_MS = 2500;
 constexpr std::uint32_t LIFT_SETTLE_MS = 100;
 constexpr std::uint32_t LIFT_STALL_MS = 250;
-constexpr std::uint32_t LIFT_UPDATE_MS = 20;
+constexpr std::uint32_t LIFT_UPDATE_MS = 10;
 
-// Lift initialization status
+enum LiftMode : int { LIFT_IDLE = 0, LIFT_MANUAL = 1, LIFT_AUTO = 2 };
+
+// Commands (written by any task, read by the lift task)
+std::atomic<int> mode{LIFT_IDLE};
+std::atomic<int> manual_power{0};
+std::atomic<float> requested_target{0.0f};
+std::atomic<std::uint32_t> request_seq{0};   // bumped for every new automatic move
+
+// Results (written by the lift task)
+std::atomic<std::uint32_t> done_seq{0};      // last request that finished
+std::atomic<bool> last_move_ok{false};
 std::atomic<bool> lift_initialized{false};
 
-// Background controller state. lift_mutex guards everything below it that both
-// the lift task (lift_step) and the main task (set_target / manual) touch.
-pros::Mutex lift_mutex;
-std::atomic<bool> auto_active{false};     // true while the task is driving the arm
-std::atomic<bool> at_target{false};
-std::atomic<bool> move_failed{false};
-double auto_target = 0.0;                 // written only while auto_active is false
+// Lift-task private
+std::uint32_t active_seq = 0;
+double auto_target = 0.0;
 std::uint32_t move_started = 0;
 std::uint32_t settled_since = 0;
 std::uint32_t stalled_since = 0;
 bool settling = false;
 bool stalling = false;
+bool braked = false;
+int bad_reads = 0;
 double previous_position = NAN;
+std::uint32_t previous_ms = 0;
 
 // Pneumatic claw state
 bool claw_closed = false;
@@ -53,22 +68,95 @@ double lift_upper_limit() {
 	return std::fabs(ARM_UPPER_POSITION_DEGREES - ARM_GROUND_POSITION_DEGREES);
 }
 
-// Only used during automatic movement: never drive past the calibrated range.
-void apply_auton_lift_power(int power, double position) {
-	if (!lift_initialized || !std::isfinite(position) || power == 0 ||
-	    (position <= 0.0 && power < 0) ||
-	    (position >= lift_upper_limit() && power > 0)) {
-		lift.brake();
-		return;
-	}
-	lift.move(std::clamp(power, -LIFT_AUTON_MAX_POWER, LIFT_AUTON_MAX_POWER));
+void hold() {
+	if (!braked) lift.brake();  // HOLD brake mode keeps the arm where it is
+	braked = true;
+}
+
+void drive_lift(int power) {
+	lift.move(power);
+	braked = false;
 }
 
 void finish_move(bool success) {
-	lift.brake();  // HOLD brake mode keeps the arm where it is
-	at_target = success;
-	move_failed = !success;
-	auto_active = false;
+	hold();
+	last_move_ok = success;
+	done_seq = active_seq;
+}
+
+// One step of the automatic move `active_seq`.
+void auto_step() {
+	if (done_seq.load() == active_seq) {  // finished: hold position
+		hold();
+		return;
+	}
+
+	const std::uint32_t now = pros::millis();
+	const double position = get_lift_position();
+	if (!std::isfinite(position)) {
+		// One bad read aborts this move; only a run of them disables the lift.
+		if (++bad_reads >= LIFT_BAD_READS_TO_DISABLE) lift_initialized = false;
+		finish_move(false);
+		return;
+	}
+	bad_reads = 0;
+
+	// Far outside the calibrated range: sensor reversed or slipped. Stop pushing.
+	if (position < -LIFT_RUNAWAY_MARGIN || position > lift_upper_limit() + LIFT_RUNAWAY_MARGIN) {
+		finish_move(false);
+		return;
+	}
+
+	const double error = auto_target - position;
+	const double speed = (std::isfinite(previous_position) && now > previous_ms)
+		? std::fabs(position - previous_position) * 1000.0 / (now - previous_ms) : 1e9;
+	previous_position = position;
+	previous_ms = now;
+
+	if (std::fabs(error) <= LIFT_TOLERANCE) {
+		hold();
+		if (!settling) {
+			settled_since = now;
+			settling = true;
+		} else if (now - settled_since >= LIFT_SETTLE_MS) {
+			finish_move(true);
+		}
+		return;
+	}
+	settling = false;
+
+	if (now - move_started >= LIFT_TIMEOUT_MS) {
+		finish_move(false);
+		return;
+	}
+
+	// Stalled close to the target (gravity or a game element): accept it rather than
+	// burning the whole timeout.
+	if (now - move_started > 200 && speed < 5.0 && std::fabs(error) <= LIFT_STALL_ACCEPT_ERROR) {
+		if (!stalling) {
+			stalled_since = now;
+			stalling = true;
+		} else if (now - stalled_since >= LIFT_STALL_MS) {
+			finish_move(true);
+			return;
+		}
+	} else {
+		stalling = false;
+	}
+
+	// P control + gravity feedforward + friction floor, clamped to the auton limit.
+	double output = LIFT_KP * error + LIFT_KG;
+	if (std::fabs(output) < LIFT_MIN_POWER) output = error > 0.0 ? LIFT_MIN_POWER : -LIFT_MIN_POWER;
+	output = std::clamp(output, -static_cast<double>(LIFT_AUTON_MAX_POWER),
+	                    static_cast<double>(LIFT_AUTON_MAX_POWER));
+	const int power = static_cast<int>(std::lround(output));
+
+	// Never drive past the calibrated range.
+	if ((position <= 0.0 && power < 0) || (position >= lift_upper_limit() && power > 0)) {
+		hold();
+		return;
+	}
+	drive_lift(power);
 }
 
 }  // namespace
@@ -78,6 +166,40 @@ double get_lift_position() {
 	const auto raw = lift_rotation.get_position();
 	if (raw == PROS_ERR) return NAN;
 	return (raw / 100.0 - ARM_GROUND_POSITION_DEGREES) * lift_direction();
+}
+
+// =======================================
+// LIFT TASK
+// =======================================
+
+void lift_step() {
+	switch (mode.load()) {
+		case LIFT_MANUAL: {
+			const int p = manual_power.load();
+			if (p == 0) hold();
+			else drive_lift(p);
+			break;
+		}
+		case LIFT_AUTO: {
+			const std::uint32_t seq = request_seq.load();
+			if (seq != active_seq) {  // latch a new request
+				active_seq = seq;
+				auto_target = requested_target.load();
+				move_started = pros::millis();
+				settling = stalling = false;
+				previous_position = NAN;
+			}
+			if (pros::competition::is_disabled()) {
+				finish_move(false);
+				break;
+			}
+			auto_step();
+			break;
+		}
+		default:
+			hold();
+			break;
+	}
 }
 
 // =======================================
@@ -125,145 +247,54 @@ void control_intake(int power) {
 }
 
 // =======================================
-// MANUAL LIFT CONTROL
+// COMMANDS
 // =======================================
 
 void stop_lift() {
-	lift_mutex.take();
-	auto_active = false;
-	lift.brake();
-	lift_mutex.give();
+	manual_power = 0;
+	mode = LIFT_IDLE;
+	done_seq = request_seq.load();  // any pending automatic move counts as ended
+	last_move_ok = false;
 }
 
 // Manual power has no sensor limits (driver is in charge). L2 (lower_to_ground)
 // starts an automatic move to the ground that the driver can interrupt any time.
 void control_lift(int power, bool lower_to_ground) {
 	const int limited_power = std::clamp(power, -LIFT_MANUAL_POWER, LIFT_MANUAL_POWER);
-
 	if (limited_power != 0) {
-		lift_mutex.take();
-		auto_active = false;  // driver override
-		lift.move(limited_power);
-		lift_mutex.give();
+		manual_power = limited_power;
+		mode = LIFT_MANUAL;  // driver override
 	} else if (lower_to_ground) {
 		lift_set_target(0.0);
-	} else {
-		lift_mutex.take();
-		if (!auto_active) lift.brake();
-		lift_mutex.give();
+	} else if (mode.load() == LIFT_MANUAL) {
+		manual_power = 0;  // released: hold position
 	}
 }
-
-// =======================================
-// AUTOMATIC LIFT (BACKGROUND P CONTROLLER)
-// =======================================
 
 void lift_set_target(double target_degrees) {
-	lift_mutex.take();
-	auto_active = false;
-	at_target = false;
 	if (!lift_limits_configured() || !std::isfinite(target_degrees)) {
-		move_failed = true;
-		lift.brake();
-		lift_mutex.give();
-		return;
+		last_move_ok = false;
+		return;  // nothing pending: lift_wait()/lift_moving() return immediately
 	}
-	auto_target = std::clamp(target_degrees, 0.0, lift_upper_limit());
-	move_started = pros::millis();
-	settling = false;
-	stalling = false;
-	previous_position = NAN;
-	move_failed = false;
-	auto_active = true;
-	lift_mutex.give();
-}
-
-namespace {
-void lift_step_locked();
-}
-
-void lift_step() {
-	lift_mutex.take();
-	lift_step_locked();
-	lift_mutex.give();
-}
-
-namespace {
-void lift_step_locked() {
-	if (!auto_active) return;
-
-	// Stop if the robot becomes disabled.
-	if (pros::competition::is_disabled()) {
-		finish_move(false);
-		return;
-	}
-
-	const std::uint32_t now = pros::millis();
-	const double position = get_lift_position();
-	if (!std::isfinite(position)) {
-		lift_initialized = false;
-		finish_move(false);
-		return;
-	}
-
-	const double error = auto_target - position;
-	const double speed = std::isfinite(previous_position)
-		? std::fabs(position - previous_position) * 1000.0 / LIFT_UPDATE_MS : 1e9;
-	previous_position = position;
-
-	if (std::fabs(error) <= LIFT_TOLERANCE) {
-		lift.brake();
-		if (!settling) {
-			settled_since = now;
-			settling = true;
-		} else if (now - settled_since >= LIFT_SETTLE_MS) {
-			finish_move(true);
-		}
-		return;
-	}
-	settling = false;
-
-	if (now - move_started >= LIFT_TIMEOUT_MS) {
-		finish_move(false);
-		return;
-	}
-
-	// Stalled close to the target (gravity or a game element): accept it rather than
-	// burning the whole 2.5 s timeout.
-	if (now - move_started > 200 && speed < 5.0 && std::fabs(error) <= LIFT_STALL_ACCEPT_ERROR) {
-		if (!stalling) {
-			stalled_since = now;
-			stalling = true;
-		} else if (now - stalled_since >= LIFT_STALL_MS) {
-			finish_move(true);
-			return;
-		}
-	} else {
-		stalling = false;
-	}
-
-	// Proportional control with a friction floor.
-	double output = std::clamp(LIFT_KP * error, -static_cast<double>(LIFT_AUTON_MAX_POWER),
-	                           static_cast<double>(LIFT_AUTON_MAX_POWER));
-	if (std::fabs(output) < LIFT_MIN_POWER) output = error > 0.0 ? LIFT_MIN_POWER : -LIFT_MIN_POWER;
-	apply_auton_lift_power(static_cast<int>(std::lround(output)), position);
-}
-}  // namespace
-
-bool lift_at_target() {
-	return at_target;
+	requested_target = static_cast<float>(std::clamp(target_degrees, 0.0, lift_upper_limit()));
+	request_seq.fetch_add(1);
+	mode = LIFT_AUTO;
 }
 
 bool lift_moving() {
-	return auto_active;
+	return mode.load() == LIFT_AUTO && done_seq.load() != request_seq.load();
+}
+
+bool lift_at_target() {
+	return !lift_moving() && last_move_ok.load();
 }
 
 bool lift_wait(std::uint32_t timeout_ms) {
 	const std::uint32_t start = pros::millis();
-	while (auto_active && pros::millis() - start < timeout_ms) {
+	while (lift_moving() && pros::millis() - start < timeout_ms) {
 		pros::delay(10);
 	}
-	return at_target && !move_failed;
+	return lift_at_target();
 }
 
 // Blocking move: returns true when the target is reached.

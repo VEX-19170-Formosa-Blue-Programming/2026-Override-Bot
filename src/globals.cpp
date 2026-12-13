@@ -11,6 +11,9 @@
 const float ROBOT_SPEED = 1.0f;
 extern const float WHEEL_DIAMETER_INCHES = 2.75f;  // Diameter of the drive wheels in inches
 extern const float DRIVE_GEAR_RATIO = 1.1538f;       // External gear ratio (motor turns per wheel turn)
+// MEASURE ON THE ROBOT: center of left wheels to center of right wheels. Only used
+// when the IMU or one whole side of encoders drops out mid-match (fallback tracking).
+extern const float DRIVE_TRACK_WIDTH_INCHES = 12.0f;
 extern const float DRIVE_TOLERANCE_INCHES = 0.5f;  // Stop tolerance for linear drive in inches
 extern const float TURN_TOLERANCE_DEGREES = 1.5f;  // Stop tolerance for IMU turns in degrees
 
@@ -65,6 +68,7 @@ extern const float ARM_UPPER_POSITION_DEGREES = 72.0f;
 
 // Lift proportional controller
 extern const float LIFT_KP = 0.8f;
+extern const float LIFT_KG = 6.0f;          // Gravity feedforward added to every automatic move (tune: smallest value that holds the arm level)
 extern const float LIFT_MIN_POWER = 12.0f;  // Floor so the arm cannot hang just outside tolerance until timeout
 
 // Lift motor power limits

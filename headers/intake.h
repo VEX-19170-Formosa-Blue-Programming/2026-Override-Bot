@@ -21,7 +21,7 @@ void lift_set_target(double target_degrees);        // non-blocking: lift moves 
 bool lift_wait(std::uint32_t timeout_ms = 2500);    // block until the background move settles
 bool lift_at_target();
 bool lift_moving();                                 // true while a background move is in progress
-void lift_step();                                   // one controller update; the lift task calls this every 20 ms
+void lift_step();                                   // one controller update; the lift task calls this every 10 ms
 double get_lift_position();
 
 // Pneumatics
