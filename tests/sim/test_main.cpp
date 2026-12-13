@@ -7,6 +7,7 @@
 #include "drivetrain.h"
 #include "globals.h"
 #include "intake.h"
+#include "motor_temp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -467,6 +468,40 @@ void test_driver_controls() {
 
 }  // namespace
 
+void test_motor_temp() {
+	std::printf("\n12. motor temperature readout\n");
+	expect(classify_temp(44.0, false) == TempLevel::Ok && classify_temp(45.0, false) == TempLevel::Warm &&
+	           classify_temp(55.0, false) == TempLevel::Hot && classify_temp(30.0, true) == TempLevel::Over &&
+	           classify_temp(NAN, false) == TempLevel::NoData,
+	       "temperature levels", "ok<45 warm<55 HOT, flag=OVER, no reading=--");
+
+	const int r0 = master.rumbles;
+	motor_temp_update(100000, true);  // first call: sample + first motor
+	const std::string first = master.rows[2];
+	motor_temp_update(101300, true);
+	const std::string second = master.rows[2];
+	expect(first == "LDrv1 30C ok   " && second == "LDrv2 30C ok   ", "cool motors cycle on row 2",
+	       "'%s' then '%s'", first.c_str(), second.c_str());
+
+	lift.sim_temp_c = {40.0, 57.0};  // arm motor 2 (port 6) overheats
+	motor_temp_update(102400, true);  // samples, buzzes the driver
+	motor_temp_update(103700, true);
+	const std::string hot1 = master.rows[2];
+	motor_temp_update(105000, true);
+	const std::string hot2 = master.rows[2];
+	expect(master.rumbles == r0 + 1 && hot1 == "Lift2 57C HOT! " && hot2 == hot1,
+	       "hot motor pinned on row 2 + one rumble", "'%s' '%s', rumbles %d", hot1.c_str(), hot2.c_str(),
+	       master.rumbles - r0);
+
+	std::string line;
+	for (int i = 0; i < 15; ++i) {
+		motor_temp_update(106300 + 1300 * i, true);
+		if (master.rows[2].size() > line.size()) line = master.rows[2];
+	}
+	expect(line.size() <= 15, "row fits the 15-char controller line", "'%s'", line.c_str());
+	lift.sim_temp_c = {};
+}
+
 int main() {
 	std::printf("=== sim tests: current src/ ===\n");
 	robot_init();
@@ -483,5 +518,6 @@ int main() {
 	test_robustness();
 	test_motion_cancel();
 	test_driver_controls();
+	test_motor_temp();
 	return check::summary("current src");
 }
