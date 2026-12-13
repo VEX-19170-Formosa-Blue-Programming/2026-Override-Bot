@@ -163,6 +163,22 @@ void opcontrol() {
 	bool turbo_boost = true;
 	stop_lift();  // driver takes over from any automatic lift move
 
+	// Hold B to cancel a running test path (practice only: never fires on a
+	// competition switch). B is free since the intake was removed.
+	set_motion_cancel_check([] {
+		return !pros::competition::is_connected() && master.get_digital(DIGITAL_B);
+	});
+	clear_motion_cancel();
+	// Runs after every test: if B cancelled it, also stop the arm, which the
+	// routine may have left moving.
+	const auto after_test = [] {
+		if (motion_cancelled()) {
+			stop_lift();
+			pros::lcd::set_text(3, "Test cancelled (B)");
+		}
+		clear_motion_cancel();
+	};
+
 	while (true) {
 		// PID testing using D-pad buttons (disabled when connected to competition switch)
 		if (!pros::competition::is_connected()) {
@@ -170,17 +186,21 @@ void opcontrol() {
 			if (master.get_digital_new_press(DIGITAL_RIGHT)) {
 				sync_target_heading();
 				turn_relative(90.0, 90.0);
+				after_test();
 			}
 			else if (master.get_digital_new_press(DIGITAL_LEFT)) {
 				sync_target_heading();
 				turn_relative(-90.0, 90.0);
+				after_test();
 			}
 			else if (master.get_digital_new_press(DIGITAL_UP)) {
 				odom_out_and_back_test();
+				after_test();
 			}
 			else if (master.get_digital_new_press(DIGITAL_DOWN)) {
 				sync_target_heading();
 				drive_forward_inches(-20.0, 90.0);
+				after_test();
 			}
 		}
 		if (master.get_digital_new_press(DIGITAL_Y)) {
@@ -204,7 +224,10 @@ void opcontrol() {
 			// lost; both sources are consumed so one press never runs the test twice.
 			const bool brain_request = auton_test_requested.exchange(false);
 			const bool controller_request = master.get_digital_new_press(DIGITAL_A);
-			if (brain_request || controller_request) run_auton_test();
+			if (brain_request || controller_request) {
+				run_auton_test();
+				after_test();
+			}
 		}
 
 		// Get user input

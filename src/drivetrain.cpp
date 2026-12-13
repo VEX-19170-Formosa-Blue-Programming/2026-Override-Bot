@@ -59,6 +59,15 @@ bool imu_was_lost = true;
 std::vector<double> prev_motor_left, prev_motor_right;
 
 // Main-task private
+bool (*cancel_check)() = nullptr;           // set_motion_cancel_check(); polled in motion loops
+std::atomic<bool> cancel_latched{false};
+
+// True if motions should stop. Latches, so the rest of a test path is skipped too.
+bool cancel_requested() {
+	if (!cancel_latched.load() && cancel_check != nullptr && cancel_check()) cancel_latched = true;
+	return cancel_latched.load();
+}
+
 double target_heading = 0.0;   // the heading straight drives hold
 double last_forward = 0.0;     // last forward command, so slew carries across chained motions
 
@@ -253,6 +262,10 @@ bool turn_to_continuous(double target, double default_power, const MotionOptions
 	last_forward = 0.0;
 
 	while (pros::millis() - start_time < timeout) {
+		if (cancel_requested()) {
+			stop_drive();
+			return false;
+		}
 		const std::uint32_t now = pros::millis();
 		const double dt = std::max((now - previous_time) / 1000.0, 0.001);
 		previous_time = now;
@@ -441,9 +454,24 @@ void stop_drive() {
 }
 
 void drive_timed(int left_power, int right_power, std::uint32_t duration_ms) {
-	set_drive_power(left_power, right_power);
-	pros::delay(duration_ms);
+	const std::uint32_t start = pros::millis();
+	while (!cancel_requested() && pros::millis() - start < duration_ms) {
+		set_drive_power(left_power, right_power);
+		pros::delay(LOOP_MS);
+	}
 	stop_drive();
+}
+
+void set_motion_cancel_check(bool (*check)()) {
+	cancel_check = check;
+}
+
+void clear_motion_cancel() {
+	cancel_latched = false;
+}
+
+bool motion_cancelled() {
+	return cancel_latched.load();
 }
 
 // =======================================
@@ -525,6 +553,10 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 	bool in_distance_band = false;
 
 	while (pros::millis() - start_time < timeout) {
+		if (cancel_requested()) {
+			stop_drive();
+			return false;
+		}
 		const std::uint32_t now = pros::millis();
 		const double dt = std::max((now - previous_time) / 1000.0, 0.001);
 		previous_time = now;
