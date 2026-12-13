@@ -87,7 +87,7 @@ void initialize() {
 	pros::lcd::set_text(0, "Calibrating IMU...");
 
 	// Blocking reset ensures full ~2s IMU calibration before auton/opcontrol starts
-	imu_sensor.reset(true);
+	const bool imu_ok = imu_sensor.reset(true) == 1;
 	imu_sensor.tare_rotation();
 	set_pose(0.0, 0.0, 0.0);
 	start_odometry();
@@ -97,6 +97,9 @@ void initialize() {
 	pros::lcd::register_btn2_cb(on_right_button);
 	update_auton_lcd();
 	show_auton_on_controller();
+	if (!imu_ok) {
+		pros::lcd::set_text(6, "IMU FAIL: check port/cable");
+	}
 	if (!lift_ok) {
 		pros::lcd::set_text(4, "LIFT INIT FAILED: arm down?");
 		pros::lcd::set_text(5, "Check rotation sensor");
@@ -132,9 +135,16 @@ void competition_initialize() {
 }
 
 void autonomous() {
-	// Wait briefly if IMU is still calibrating (safety guard)
+	// Wait briefly if the IMU is still calibrating. get_status() is a bit field and
+	// reads 0xFF on error (which also has the CALIBRATING bit set), so a missing or
+	// faulted IMU must not count as "calibrating" or auton would idle for 2.5 s.
 	std::uint32_t cal_wait = 0;
-	while (imu_sensor.is_calibrating() && cal_wait < 2500) {
+	while (cal_wait < 2500) {
+		const auto status = static_cast<std::uint32_t>(imu_sensor.get_status());
+		if (status == static_cast<std::uint32_t>(pros::E_IMU_STATUS_ERROR) ||
+		    (status & static_cast<std::uint32_t>(pros::E_IMU_STATUS_CALIBRATING)) == 0) {
+			break;
+		}
 		pros::delay(20);
 		cal_wait += 20;
 	}
