@@ -16,6 +16,10 @@ extern const float DRIVE_TOLERANCE_INCHES;
 extern const float TURN_TOLERANCE_DEGREES;
 extern const float IMU_SCALE;
 extern const int DRIVER_DEADBAND;
+extern const float DRIVER_FORWARD_EXPO;
+extern const float DRIVER_TURN_EXPO;
+extern const float DRIVER_TURN_SCALE;
+extern const float DRIVER_PRECISION_SPEED;
 
 // Linear drive PID (error in inches)
 extern const float DRIVE_PID_KP;
@@ -62,6 +66,8 @@ extern const float LIFT_KP;
 extern const float LIFT_KG;
 extern const float LIFT_MIN_POWER;
 extern const int LIFT_MANUAL_POWER;
+extern const float LIFT_MANUAL_SLOW_ZONE_DEGREES;
+extern const int LIFT_MANUAL_SLOW_POWER;
 extern const int LIFT_AUTON_MAX_POWER;
 
 // ---------------------------------------

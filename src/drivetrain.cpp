@@ -435,14 +435,41 @@ void set_drive_power(int left_power, int right_power) {
 	support_right.move(clamped_right);
 }
 
-// Arcade control scheme
+// =======================================
+// DRIVER CONTROL
+// =======================================
+
+double driver_curve(double stick, double expo) {
+	const double deadband = std::clamp(static_cast<double>(DRIVER_DEADBAND), 0.0, 126.0);
+	const double magnitude = std::fabs(stick);
+	if (!std::isfinite(stick) || magnitude <= deadband) return 0.0;
+	// Rescale what is left after the deadband to 0..1, so output starts at 0 instead of jumping.
+	const double s = std::min((magnitude - deadband) / (127.0 - deadband), 1.0);
+	// Blend of linear and cubic: slope (1 - k) at center for fine aiming, 1.0 at full stick.
+	const double k = std::clamp(expo, 0.0, 1.0);
+	const double out = (1.0 - k) * s + k * s * s * s;
+	return stick < 0.0 ? -out : out;
+}
+
+DrivePowers driver_arcade_powers(float dir, float turn, float speed) {
+	const double forward = driver_curve(dir, DRIVER_FORWARD_EXPO);
+	const double rotate = driver_curve(turn, DRIVER_TURN_EXPO) * DRIVER_TURN_SCALE;
+	double left = forward + rotate;
+	double right = forward - rotate;
+	// Desaturate: keep the left/right ratio instead of clipping one side at full power.
+	const double peak = std::max(std::fabs(left), std::fabs(right));
+	if (peak > 1.0) {
+		left /= peak;
+		right /= peak;
+	}
+	const double scale = 127.0 * std::clamp(static_cast<double>(speed), 0.0, 1.0);
+	return DrivePowers{static_cast<int>(std::lround(left * scale)),
+	                   static_cast<int>(std::lround(right * scale))};
+}
+
 void arcade_drive_offset(float dir, float turn, float speed) {
-	if (std::fabs(dir) <= DRIVER_DEADBAND) dir = 0.0f;
-	if (std::fabs(turn) <= DRIVER_DEADBAND) turn = 0.0f;
-	const float left_power = std::clamp((dir + turn) * speed, -127.0f, 127.0f);
-	const float right_power = std::clamp((dir - turn) * speed, -127.0f, 127.0f);
-	set_drive_power(static_cast<int>(std::lround(left_power)),
-	                static_cast<int>(std::lround(right_power)));
+	const DrivePowers p = driver_arcade_powers(dir, turn, speed);
+	set_drive_power(p.left, p.right);
 }
 
 void stop_drive() {

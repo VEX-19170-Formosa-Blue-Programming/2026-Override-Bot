@@ -205,7 +205,7 @@ void opcontrol() {
 		}
 		if (master.get_digital_new_press(DIGITAL_Y)) {
 			turbo_boost = !turbo_boost;
-			rumble_pending = true;  // sent below, through the controller rate limit
+			rumble_pending = true;  // sent below, through the controller rate limit: "." turbo, "-" precision
 		}
 
 		// Handle controller connection status
@@ -233,7 +233,7 @@ void opcontrol() {
 		// Get user input
 		int dir = master.get_analog(ANALOG_LEFT_Y);
 		int turn = master.get_analog(ANALOG_RIGHT_X);
-		arcade_drive_offset(dir, turn, turbo_boost ? ROBOT_SPEED : ROBOT_SPEED * 0.75f);
+		arcade_drive_offset(dir, turn, turbo_boost ? ROBOT_SPEED : ROBOT_SPEED * DRIVER_PRECISION_SPEED);
 
 		const int lift_power = master.get_digital(DIGITAL_R1) ? 127 :
 			master.get_digital(DIGITAL_L1) ? -127 : 0;
@@ -243,6 +243,10 @@ void opcontrol() {
 		}
 
 		const bool lower_arm = master.get_digital_new_press(DIGITAL_L2);
+		// X: automatic raise to the scoring height (the mirror of L2). R1/L1 interrupt it.
+		if (master.get_digital_new_press(DIGITAL_X) && lift_power == 0 && !lower_arm) {
+			lift_set_target(ARM_UPPER_POSITION_DEGREES - ARM_GROUND_POSITION_DEGREES);
+		}
 
 		control_lift(lift_power, lower_arm);
 
@@ -251,7 +255,7 @@ void opcontrol() {
 		const std::uint32_t now = pros::millis();
 		const bool controller_free = now - last_controller_print >= CONTROLLER_PRINT_GAP_MS;
 		if (controller_free && rumble_pending) {
-			master.rumble(".");
+			master.rumble(turbo_boost ? "." : "-");
 			rumble_pending = false;
 			last_controller_print = now;
 		}
@@ -275,6 +279,6 @@ void opcontrol() {
 			last_lcd_update = now;
 		}
 
-		pros::delay(20);
+		pros::delay(10);  // stick-to-motor latency; prints are time-gated above
 	}
 }

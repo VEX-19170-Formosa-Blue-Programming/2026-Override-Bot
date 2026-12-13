@@ -161,6 +161,23 @@ void auto_step() {
 
 }  // namespace
 
+// Manual lowering near the ground: slow down, then stop at 0 instead of stalling the
+// motors against the hard stop. Raising is never limited, and with no calibrated
+// sensor the driver keeps full power.
+static int manual_power_limited(int power) {
+	if (power >= 0 || !lift_limits_configured()) return power;
+	const double position = get_lift_position();
+	if (!std::isfinite(position)) return power;
+	if (position <= 0.5) return 0;
+	if (position >= LIFT_MANUAL_SLOW_ZONE_DEGREES) return power;
+	// Linear ramp from full power at the top of the zone down to the slow power at 0,
+	// so the arm has room to decelerate instead of hitting a sudden step.
+	const double frac = position / LIFT_MANUAL_SLOW_ZONE_DEGREES;
+	const int limit = static_cast<int>(std::lround(
+		LIFT_MANUAL_SLOW_POWER + (LIFT_MANUAL_POWER - LIFT_MANUAL_SLOW_POWER) * frac));
+	return std::max(power, -limit);
+}
+
 // Read cumulative rotation sensor position. Ground is normalized to 0 degrees.
 double get_lift_position() {
 	const auto raw = lift_rotation.get_position();
@@ -175,7 +192,7 @@ double get_lift_position() {
 void lift_step() {
 	switch (mode.load()) {
 		case LIFT_MANUAL: {
-			const int p = manual_power.load();
+			const int p = manual_power_limited(manual_power.load());
 			if (p == 0) hold();
 			else drive_lift(p);
 			break;

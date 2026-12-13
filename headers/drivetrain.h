@@ -39,7 +39,21 @@ struct MotionOptions {
 // ---------------------------------------
 // DRIVE API
 // ---------------------------------------
-void arcade_drive_offset(float dir, float turn, float speed);  // Arcade movement scheme
+// Driver arcade drive: stick values -127..127, speed = overall scale (1.0 = full).
+void arcade_drive_offset(float dir, float turn, float speed);
+
+// The mapping arcade_drive_offset uses, without touching the motors (sim tests).
+// Per stick: deadband with the rest of the range rescaled (no jump at the edge),
+// then an expo curve (fine control near center, still 127 at full stick). Turn is
+// scaled by DRIVER_TURN_SCALE. If a side would exceed 127, BOTH sides are scaled
+// down together, so a turn at full throttle still turns instead of clipping.
+struct DrivePowers {
+	int left = 0;
+	int right = 0;
+};
+DrivePowers driver_arcade_powers(float dir, float turn, float speed);
+// One stick through deadband + expo. Input -127..127, output -1..1.
+double driver_curve(double stick, double expo);
 void set_drive_power(int left_power, int right_power);
 void stop_drive();
 

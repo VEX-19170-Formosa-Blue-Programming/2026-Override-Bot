@@ -371,6 +371,67 @@ void test_motion_cancel() {
 	       sim::state().y);
 }
 
+// Driver mapping: deadband, expo curve, turn scale, desaturation.
+void test_driver_controls() {
+	std::printf("\n11. driver controls\n");
+	const DrivePowers rest = driver_arcade_powers(static_cast<float>(DRIVER_DEADBAND), 0.0f, 1.0f);
+	const DrivePowers edge = driver_arcade_powers(static_cast<float>(DRIVER_DEADBAND + 1), 0.0f, 1.0f);
+	expect(rest.left == 0 && rest.right == 0 && std::abs(edge.left) <= 2, "deadband: no jump at its edge",
+	       "at db %d, just past %d", rest.left, edge.left);
+	const DrivePowers full = driver_arcade_powers(127.0f, 0.0f, 1.0f);
+	const DrivePowers back = driver_arcade_powers(-127.0f, 0.0f, 1.0f);
+	expect(full.left == 127 && full.right == 127 && back.left == -127, "full stick = full power",
+	       "fwd %d/%d back %d", full.left, full.right, back.left);
+	// Monotonic and finer than linear near center.
+	bool monotonic = true;
+	int prev = -1;
+	for (int x = 0; x <= 127; ++x) {
+		const int out = driver_arcade_powers(static_cast<float>(x), 0.0f, 1.0f).left;
+		if (out < prev) monotonic = false;
+		prev = out;
+	}
+	const int half = driver_arcade_powers(64.0f, 0.0f, 1.0f).left;
+	expect(monotonic && half < 64 && half > 30, "curve monotonic, softer than linear mid-stick",
+	       "half stick -> %d", half);
+	const DrivePowers spin = driver_arcade_powers(0.0f, 127.0f, 1.0f);
+	expect(spin.left == -spin.right && spin.left < 127 && spin.left > 90, "full turn scaled by DRIVER_TURN_SCALE",
+	       "%d/%d", spin.left, spin.right);
+	// Full throttle + part turn: clipping would give 127 / (127 - 2t), a much wider arc than asked.
+	// Desaturated, the right/left ratio is the one the sticks asked for.
+	const double t = driver_curve(80.0, DRIVER_TURN_EXPO) * DRIVER_TURN_SCALE;
+	const DrivePowers arc = driver_arcade_powers(127.0f, 80.0f, 1.0f);
+	const double want_ratio = (1.0 - t) / (1.0 + t);
+	const double got_ratio = static_cast<double>(arc.right) / arc.left;
+	expect(arc.left == 127 && std::fabs(got_ratio - want_ratio) < 0.02, "full throttle + turn keeps its ratio",
+	       "%d/%d ratio %.3f (want %.3f)", arc.left, arc.right, got_ratio, want_ratio);
+	const DrivePowers slow = driver_arcade_powers(127.0f, 0.0f, DRIVER_PRECISION_SPEED);
+	expect(slow.left == static_cast<int>(std::lround(127.0 * DRIVER_PRECISION_SPEED)), "precision speed scale",
+	       "%d", slow.left);
+	expect(driver_arcade_powers(NAN, NAN, 1.0f).left == 0, "NaN sticks give zero", "ok");
+
+	// Manual lowering stops at the ground and is slowed near it.
+	lift_to_position(40.0);
+	pros::delay(200);
+	control_lift(-127);
+	double peak_rate_low = 0.0;
+	for (int i = 0; i < 150; ++i) {  // 1.5 s, far longer than the drop takes
+		pros::delay(10);
+		if (sim::state().lift_deg < 3.0)
+			peak_rate_low = std::max(peak_rate_low, std::fabs(sim::state().lift_rate));
+	}
+	const double rest_deg = sim::state().lift_deg;
+	control_lift(0);
+	expect(rest_deg > -1.0 && rest_deg < 2.0, "manual lower stops at the ground", "%.2f deg", rest_deg);
+	expect(peak_rate_low < 130.0, "manual lower slowed near the ground (vs 250 unlimited)",
+	       "peak %.0f deg/s in the last 3 deg", peak_rate_low);
+	control_lift(127);
+	pros::delay(150);
+	control_lift(0);
+	expect(sim::state().lift_deg > 10.0, "raising from the ground is never limited", "%.2f deg",
+	       sim::state().lift_deg);
+	lift_home();
+}
+
 }  // namespace
 
 int main() {
@@ -386,5 +447,6 @@ int main() {
 	test_autons();
 	test_robustness();
 	test_motion_cancel();
+	test_driver_controls();
 	return check::summary("current src");
 }
