@@ -1,0 +1,58 @@
+# Builds the PROS project with the real ARM toolchain on every push and pull request,
+# so a change that does not compile is caught before anyone downloads it to the robot.
+name: PROS build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash  # -eo pipefail, so `make | tee` still fails the step on a build error
+    steps:
+      - uses: actions/checkout@v4
+
+      # Kernel 4.2.2's common.mk compiles with --std=gnu++26, which needs GCC 14+.
+      # (13.3 rejects it.) 14.2.Rel1 was verified to build this project with 0 warnings.
+      - uses: carlosperate/arm-none-eabi-gcc-action@v1
+        with:
+          release: '14.2.Rel1'
+
+      - name: Toolchain version
+        run: arm-none-eabi-g++ --version
+
+      # The stock PROS flags enable almost no warnings, so CI adds -Wall -Wextra.
+      # Passing EXTRA_CXXFLAGS on the command line does not change local builds.
+      - name: Build (hot/cold packages, -Wall -Wextra)
+        run: make -j"$(nproc)" EXTRA_CXXFLAGS="-Wall -Wextra -fdiagnostics-color=never" 2>&1 | tee build.log
+
+      - name: Fail on compiler warnings in project code
+        run: |
+          if grep -E '^(src|headers)/[^:]+:[0-9]+:[0-9]+: warning:' build.log > warnings.txt; then
+            while IFS=: read -r file line col rest; do
+              echo "::warning file=${file},line=${line},col=${col}::${rest# warning: }"
+            done < warnings.txt
+            echo "::error::$(wc -l < warnings.txt) compiler warning(s) in src/ or headers/."
+            exit 1
+          fi
+
+      - name: Image size
+        run: arm-none-eabi-size bin/*.elf
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pros-binaries
+          path: |
+            bin/*.bin
+            bin/*.elf
+          if-no-files-found: error
