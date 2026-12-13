@@ -26,7 +26,9 @@ constexpr std::uint32_t LIFT_UPDATE_MS = 20;
 // Lift initialization status
 std::atomic<bool> lift_initialized{false};
 
-// Background controller state
+// Background controller state. lift_mutex guards everything below it that both
+// the lift task (lift_step) and the main task (set_target / manual) touch.
+pros::Mutex lift_mutex;
 std::atomic<bool> auto_active{false};     // true while the task is driving the arm
 std::atomic<bool> at_target{false};
 std::atomic<bool> move_failed{false};
@@ -84,9 +86,8 @@ double get_lift_position() {
 
 // The lift MUST be physically retracted when this function is called.
 bool initialize_lift() {
-	lift.brake();
+	stop_lift();
 	lift_initialized = false;
-	auto_active = false;
 
 	if (lift_rotation.set_position(0) != 1) return false;  // establish the ground reference
 	pros::delay(20);
@@ -127,8 +128,10 @@ void control_intake(int power) {
 // =======================================
 
 void stop_lift() {
+	lift_mutex.take();
 	auto_active = false;
 	lift.brake();
+	lift_mutex.give();
 }
 
 // Manual power has no sensor limits (driver is in charge). L2 (lower_to_ground)
@@ -137,12 +140,16 @@ void control_lift(int power, bool lower_to_ground) {
 	const int limited_power = std::clamp(power, -LIFT_MANUAL_POWER, LIFT_MANUAL_POWER);
 
 	if (limited_power != 0) {
+		lift_mutex.take();
 		auto_active = false;  // driver override
 		lift.move(limited_power);
+		lift_mutex.give();
 	} else if (lower_to_ground) {
 		lift_set_target(0.0);
-	} else if (!auto_active) {
-		lift.brake();
+	} else {
+		lift_mutex.take();
+		if (!auto_active) lift.brake();
+		lift_mutex.give();
 	}
 }
 
@@ -151,11 +158,13 @@ void control_lift(int power, bool lower_to_ground) {
 // =======================================
 
 void lift_set_target(double target_degrees) {
-	auto_active = false;  // pause the task while the target changes
+	lift_mutex.take();
+	auto_active = false;
 	at_target = false;
 	if (!lift_limits_configured() || !std::isfinite(target_degrees)) {
 		move_failed = true;
 		lift.brake();
+		lift_mutex.give();
 		return;
 	}
 	auto_target = std::clamp(target_degrees, 0.0, lift_upper_limit());
@@ -165,9 +174,21 @@ void lift_set_target(double target_degrees) {
 	previous_position = NAN;
 	move_failed = false;
 	auto_active = true;
+	lift_mutex.give();
+}
+
+namespace {
+void lift_step_locked();
 }
 
 void lift_step() {
+	lift_mutex.take();
+	lift_step_locked();
+	lift_mutex.give();
+}
+
+namespace {
+void lift_step_locked() {
 	if (!auto_active) return;
 
 	// Stop if the robot becomes disabled.
@@ -226,6 +247,7 @@ void lift_step() {
 	if (std::fabs(output) < LIFT_MIN_POWER) output = error > 0.0 ? LIFT_MIN_POWER : -LIFT_MIN_POWER;
 	apply_auton_lift_power(static_cast<int>(std::lround(output)), position);
 }
+}  // namespace
 
 bool lift_at_target() {
 	return at_target;

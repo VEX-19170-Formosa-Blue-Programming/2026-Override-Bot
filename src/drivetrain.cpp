@@ -21,6 +21,7 @@ namespace {
 
 constexpr std::uint32_t LOOP_MS = 10;
 constexpr std::uint32_t STALL_GRACE_MS = 300;  // ignore stall checks while the robot launches
+constexpr std::uint32_t DRIVE_HEADING_ONLY_LIMIT_MS = 250;  // max time spent fixing heading after distance is done
 constexpr double RAD_PER_DEG = M_PI / 180.0;
 
 // ---------------------------------------
@@ -115,6 +116,23 @@ std::uint32_t scaled_timeout(std::uint32_t requested, std::uint32_t base, double
 	return static_cast<std::uint32_t>(std::min<double>(t, cap));
 }
 
+// Speed measured over 100 ms windows: a 10 ms encoder delta is below one tick at
+// creep speed, which makes per-loop speed too noisy for stall detection.
+struct SpeedWindow {
+	std::uint32_t start_ms;
+	double start_value;
+	double speed = 1e9;  // "fast" until the first window completes
+	SpeedWindow(std::uint32_t now, double value) : start_ms(now), start_value(value) {}
+	// Returns true when a new speed value was computed.
+	bool update(std::uint32_t now, double value) {
+		if (now - start_ms < 100) return false;
+		speed = std::fabs(value - start_value) * 1000.0 / (now - start_ms);
+		start_ms = now;
+		start_value = value;
+		return true;
+	}
+};
+
 void maybe_trigger(const MotionOptions &opts, double progress, bool &fired) {
 	if (!fired && opts.on_trigger && opts.trigger_at >= 0.0 && progress >= opts.trigger_at) {
 		fired = true;
@@ -153,7 +171,7 @@ bool turn_to_continuous(double target, double default_power, const MotionOptions
 	std::uint32_t previous_time = start_time;
 	std::uint32_t settled_since = 0, stalled_since = 0;
 	bool settling = false, stalling = false, fired = false;
-	double previous_heading = start;
+	SpeedWindow rate_window(start_time, start);
 	last_forward = 0.0;
 
 	while (pros::millis() - start_time < timeout) {
@@ -167,8 +185,7 @@ bool turn_to_continuous(double target, double default_power, const MotionOptions
 			return false;
 		}
 		const double error = target - heading;
-		const double rate = std::fabs(heading - previous_heading) / dt;
-		previous_heading = heading;
+		rate_window.update(now, heading);
 		maybe_trigger(opts, std::fabs(heading - start), fired);
 
 		// Chained exit: hand off to the next motion while still rotating.
@@ -195,7 +212,7 @@ bool turn_to_continuous(double target, double default_power, const MotionOptions
 			set_drive_power(power, -power);
 
 			// Stall: not rotating although we are commanding it to.
-			if (now - start_time > STALL_GRACE_MS && rate < STALL_SPEED_DEGREES_PER_SEC) {
+			if (now - start_time > STALL_GRACE_MS && rate_window.speed < STALL_SPEED_DEGREES_PER_SEC) {
 				if (!stalling) {
 					stalled_since = now;
 					stalling = true;
@@ -223,18 +240,25 @@ bool turn_to_continuous(double target, double default_power, const MotionOptions
 void odom_step() {
 	const double l = side_inches(left_main_mg);
 	const double r = side_inches(right_main_mg);
+
+	// Held for the whole update: set_pose() changes heading_offset and prev_heading,
+	// and must not land between reading the heading and using it.
+	pose_mutex.take();
 	const double h = read_heading();
-	if (!std::isfinite(h)) return;
 
 	// Fall back to the other side if one side lost every encoder.
 	const double left = std::isfinite(l) ? l : r;
 	const double right = std::isfinite(r) ? r : l;
-	if (!std::isfinite(left) || !std::isfinite(right)) return;
+	if (!std::isfinite(h) || !std::isfinite(left) || !std::isfinite(right)) {
+		pose_mutex.give();
+		return;
+	}
 
 	if (!std::isfinite(prev_left_in)) {
 		prev_left_in = left;
 		prev_right_in = right;
 		prev_heading = h;
+		pose_mutex.give();
 		return;
 	}
 
@@ -245,7 +269,6 @@ void odom_step() {
 	prev_right_in = right;
 	prev_heading = h;
 
-	pose_mutex.take();
 	pose.x += d_center * std::sin(mid_heading);
 	pose.y += d_center * std::cos(mid_heading);
 	pose.heading = h;
@@ -402,7 +425,9 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 	std::uint32_t previous_time = start_time;
 	std::uint32_t settled_since = 0, stalled_since = 0;
 	bool settling = false, stalling = false, fired = false;
-	double previous_position = 0.0;
+	SpeedWindow speed_window(start_time, 0.0);
+	std::uint32_t distance_settled_since = 0;
+	bool in_distance_band = false;
 
 	while (pros::millis() - start_time < timeout) {
 		const std::uint32_t now = pros::millis();
@@ -419,8 +444,7 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 		const double position = raw - start_pos;
 		const double error = inches - position;
 		const double heading_error = hold_heading - heading;
-		const double speed = std::fabs(position - previous_position) / dt;
-		previous_position = position;
+		speed_window.update(now, position);
 		maybe_trigger(opts, position * direction, fired);
 
 		// Chained exit: within the band, or already past the target.
@@ -432,6 +456,18 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 
 		const bool distance_settled = std::fabs(error) <= DRIVE_TOLERANCE_INCHES;
 		const bool heading_settled = std::fabs(heading_error) <= 2.0;
+		if (distance_settled && !in_distance_band) distance_settled_since = now;
+		in_distance_band = distance_settled;
+
+		// Distance is done but the heading is still a little off: give the in-place
+		// correction a short window, then finish anyway. The next motion aims at the
+		// target heading, so nothing is lost, and the drive never sits until timeout.
+		if (distance_settled && !heading_settled &&
+		    now - distance_settled_since >= DRIVE_HEADING_ONLY_LIMIT_MS) {
+			stop_drive();
+			flush_trigger(opts, fired);
+			return true;
+		}
 
 		if (distance_settled && heading_settled) {
 			stop_drive();
@@ -471,9 +507,11 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 		previous_heading_error = heading_error;
 		first_loop = false;
 		const double correction_limit = std::min<double>(HEADING_MAX_CORRECTION, power_limit);
-		const double correction = std::clamp(
+		double correction = std::clamp(
 			HEADING_PID_KP * heading_error + HEADING_PID_KD * heading_derivative,
 			-correction_limit, correction_limit);
+		// Pivoting in place needs at least the turn friction floor, or it cannot move.
+		if (distance_settled) correction = apply_min_power(correction, TURN_MIN_POWER);
 
 		double left_power = forward + correction;
 		double right_power = forward - correction;
@@ -488,7 +526,7 @@ bool drive_distance(double inches, const MotionOptions &opts) {
 
 		// Stall: pushing but not moving (wall, Goal, another robot).
 		if (now - start_time > STALL_GRACE_MS && !distance_settled &&
-		    speed < STALL_SPEED_INCHES_PER_SEC) {
+		    speed_window.speed < STALL_SPEED_INCHES_PER_SEC) {
 			if (!stalling) {
 				stalled_since = now;
 				stalling = true;
