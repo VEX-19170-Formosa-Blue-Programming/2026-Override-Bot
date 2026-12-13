@@ -333,6 +333,14 @@ std::uint32_t run_auton_routine(int index) {
 		return elapsed_ms();
 	}
 
+	// The claw output starts open (DigitalOut 'H', false), and ADI output while
+	// disabled isn't guaranteed, so grip the Preload now: every routine's first move
+	// drives it ~22 in to a Goal.
+	if (index != AUTON_DO_NOTHING) {
+		set_claw(true);
+		pros::delay(CLAW_CLOSE_MS);
+	}
+
 	switch (index) {
 		case 0: auton_safe_preload(1.0); break;
 		case 1: auton_safe_preload(-1.0); break;
