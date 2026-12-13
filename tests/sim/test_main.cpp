@@ -346,6 +346,31 @@ void test_robustness() {
 	       pros::Mutex::reentry_count, pros::Mutex::contention_count);
 }
 
+// Practice cancel (B in opcontrol): stops the running motion, latches so the rest
+// of a test path is skipped, and clears for the next test.
+std::uint32_t cancel_at_ms = 0;
+void test_motion_cancel() {
+	std::printf("\n10. practice cancel\n");
+	fresh();
+	cancel_at_ms = pros::millis() + 400;
+	set_motion_cancel_check([] { return pros::millis() >= cancel_at_ms; });
+	clear_motion_cancel();
+	const bool ok = drive_forward_inches(48.0);
+	const double y_at_cancel = sim::state().y;
+	expect(!ok && motion_cancelled() && y_at_cancel < 30.0, "cancel stops a 48\" drive early",
+	       "ok=%d y=%.2f", ok, y_at_cancel);
+	const std::uint32_t t0 = pros::millis();
+	const bool turned = turn_relative(90.0);
+	drive_timed(80, 80, 500);
+	expect(!turned && pros::millis() - t0 < 30, "latched: later motions return at once", "%u ms",
+	       pros::millis() - t0);
+	set_motion_cancel_check(nullptr);
+	clear_motion_cancel();
+	fresh();
+	expect(drive_forward_inches(12.0) && !motion_cancelled(), "cleared: next drive runs normally", "y=%.2f",
+	       sim::state().y);
+}
+
 }  // namespace
 
 int main() {
@@ -360,5 +385,6 @@ int main() {
 	test_lift();
 	test_autons();
 	test_robustness();
+	test_motion_cancel();
 	return check::summary("current src");
 }

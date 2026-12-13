@@ -30,7 +30,7 @@ namespace {
 // ---------------------------------------
 // Written by the LCD-button task and the competition_initialize task: atomic.
 std::atomic<int> selected_auton{0};
-volatile bool auton_test_requested = false;
+std::atomic<bool> auton_test_requested{false};  // set by the LCD task, consumed by opcontrol
 std::uint32_t last_auton_ms = 0;
 
 void update_auton_lcd() {
@@ -108,7 +108,6 @@ void initialize() {
 
 void disabled() {
 	stop_drive();
-	control_intake(0);
 	stop_lift();
 }
 
@@ -156,10 +155,29 @@ void autonomous() {
 
 void opcontrol() {
 	pros::lcd::set_text(3, "User-controlled mode initialized");
+	constexpr std::uint32_t CONTROLLER_PRINT_GAP_MS = 60;
 	std::uint32_t last_lcd_update = 0;
+	std::uint32_t last_controller_print = 0;
 	bool arm_calibration_warning_shown = false;
+	bool rumble_pending = false;
 	bool turbo_boost = true;
 	stop_lift();  // driver takes over from any automatic lift move
+
+	// Hold B to cancel a running test path (practice only: never fires on a
+	// competition switch). B is free since the intake was removed.
+	set_motion_cancel_check([] {
+		return !pros::competition::is_connected() && master.get_digital(DIGITAL_B);
+	});
+	clear_motion_cancel();
+	// Runs after every test: if B cancelled it, also stop the arm, which the
+	// routine may have left moving.
+	const auto after_test = [] {
+		if (motion_cancelled()) {
+			stop_lift();
+			pros::lcd::set_text(3, "Test cancelled (B)");
+		}
+		clear_motion_cancel();
+	};
 
 	while (true) {
 		// PID testing using D-pad buttons (disabled when connected to competition switch)
@@ -168,45 +186,54 @@ void opcontrol() {
 			if (master.get_digital_new_press(DIGITAL_RIGHT)) {
 				sync_target_heading();
 				turn_relative(90.0, 90.0);
+				after_test();
 			}
 			else if (master.get_digital_new_press(DIGITAL_LEFT)) {
 				sync_target_heading();
 				turn_relative(-90.0, 90.0);
+				after_test();
 			}
 			else if (master.get_digital_new_press(DIGITAL_UP)) {
 				odom_out_and_back_test();
+				after_test();
 			}
 			else if (master.get_digital_new_press(DIGITAL_DOWN)) {
 				sync_target_heading();
 				drive_forward_inches(-20.0, 90.0);
+				after_test();
 			}
 		}
 		if (master.get_digital_new_press(DIGITAL_Y)) {
-			master.rumble(".");
 			turbo_boost = !turbo_boost;
+			rumble_pending = true;  // sent below, through the controller rate limit
 		}
 
 		// Handle controller connection status
 		if (!master.is_connected()) {
+			// Stop everything, not just the drive: the last lift command would
+			// otherwise keep running until the radio link comes back.
 			stop_drive();
+			control_lift(0);
 			pros::delay(20);
 			continue;
 		}
 
 		// Allow quick auton test from controller when NOT on a competition switch (DIGITAL_A)
-		if (!pros::competition::is_connected() &&
-		    (master.get_digital_new_press(DIGITAL_A) || auton_test_requested)) {
-			auton_test_requested = false;
-			run_auton_test();
+		if (!pros::competition::is_connected()) {
+			// Read and clear in one step so a brain press that lands in between is not
+			// lost; both sources are consumed so one press never runs the test twice.
+			const bool brain_request = auton_test_requested.exchange(false);
+			const bool controller_request = master.get_digital_new_press(DIGITAL_A);
+			if (brain_request || controller_request) {
+				run_auton_test();
+				after_test();
+			}
 		}
 
 		// Get user input
 		int dir = master.get_analog(ANALOG_LEFT_Y);
 		int turn = master.get_analog(ANALOG_RIGHT_X);
 		arcade_drive_offset(dir, turn, turbo_boost ? ROBOT_SPEED : ROBOT_SPEED * 0.75f);
-
-		const int intake_power = master.get_digital(DIGITAL_X) ? 127 :
-			master.get_digital(DIGITAL_B) ? -127 : 0;
 
 		const int lift_power = master.get_digital(DIGITAL_R1) ? 127 :
 			master.get_digital(DIGITAL_L1) ? -127 : 0;
@@ -217,23 +244,35 @@ void opcontrol() {
 
 		const bool lower_arm = master.get_digital_new_press(DIGITAL_L2);
 
-		control_intake(intake_power);
 		control_lift(lift_power, lower_arm);
 
-		if (!arm_calibration_warning_shown && !lift_limits_configured()) {
-			master.print(1, 0, "LIFT SENSOR ERR");
-			arm_calibration_warning_shown = true;
+		// The controller accepts one print per ~50 ms and silently drops the rest, so
+		// every controller print goes through this gap check.
+		const std::uint32_t now = pros::millis();
+		const bool controller_free = now - last_controller_print >= CONTROLLER_PRINT_GAP_MS;
+		if (controller_free && rumble_pending) {
+			master.rumble(".");
+			rumble_pending = false;
+			last_controller_print = now;
 		}
-
+		else if (controller_free && !arm_calibration_warning_shown && !lift_limits_configured()) {
+			// Only mark it shown once the controller actually accepted it.
+			arm_calibration_warning_shown = master.print(1, 0, "LIFT SENSOR ERR") == 1;
+			last_controller_print = now;
+		}
 		// Update diagnostics less often so LCD and controller radio are not flooded.
-		if (pros::millis() - last_lcd_update >= static_cast<std::uint32_t>(DEBUG_TIMEOUT)) {
-			master.print(0, 0, "Lift: %.2f deg", lift_rotation.get_position() / 100.0);
+		else if (controller_free && now - last_lcd_update >= static_cast<std::uint32_t>(DEBUG_TIMEOUT)) {
+			// Calibrated arm angle (0 = ground), the same value the lift controller uses.
+			const double lift_deg = get_lift_position();
+			if (std::isfinite(lift_deg)) master.print(0, 0, "Lift: %6.1f deg", lift_deg);
+			else master.print(0, 0, "Lift: SENSOR ERR  ");
+			last_controller_print = now;
 
 			pros::lcd::print(4, "IMU Hdg: %.1f  Rot: %.1f",
 			                 imu_sensor.get_heading(), imu_sensor.get_rotation());
 			const Pose p = get_pose();
 			pros::lcd::print(5, "Odom x: %.1f  y: %.1f", p.x, p.y);
-			last_lcd_update = pros::millis();
+			last_lcd_update = now;
 		}
 
 		pros::delay(20);

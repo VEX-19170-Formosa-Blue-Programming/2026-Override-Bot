@@ -67,3 +67,14 @@ double get_target_heading();
 // Make the target heading equal the measured heading (call after the driver has
 // moved the robot by hand, before running a test motion).
 void sync_target_heading();
+
+// ---------------------------------------
+// PRACTICE CANCEL
+// The hook is polled every motion loop. Once it returns true, the current motion
+// stops and every later motion returns false at once, until clear_motion_cancel().
+// opcontrol installs a hook that only fires off a competition switch, so a long
+// test path can be stopped without the power button.
+// ---------------------------------------
+void set_motion_cancel_check(bool (*check)());
+void clear_motion_cancel();
+bool motion_cancelled();
