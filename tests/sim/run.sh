@@ -12,7 +12,7 @@ FLAGS=(-std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-functio
 # Mock main.h/api.h must come before anything else: include/ is deliberately NOT on the path.
 echo "== building current src/"
 "$CXX" "${FLAGS[@]}" -I"$here/mock" -I"$here" -I"$root/headers" \
-	"$root/src/drivetrain.cpp" "$root/src/intake.cpp" "$root/src/auton.cpp" "$root/src/globals.cpp" \
+	"$root/src/drivetrain.cpp" "$root/src/intake.cpp" "$root/src/auton.cpp" "$root/src/globals.cpp" "$root/src/motor_temp.cpp" \
 	"$here/sim.cpp" "$here/test_main.cpp" -o "$out/sim_tests" || exit 2
 
 echo "== building baseline ($(cat "$here/baseline/SNAPSHOT_REF" 2>/dev/null || echo '?'))"

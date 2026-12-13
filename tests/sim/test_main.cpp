@@ -7,6 +7,7 @@
 #include "drivetrain.h"
 #include "globals.h"
 #include "intake.h"
+#include "motor_temp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -223,6 +224,24 @@ void test_fixed_routine() {
 	const bool skills = std::strstr(AUTON_NAMES[AUTON_ROUTINE], "Skills") != nullptr;
 	expect(skills || t < 15000, "AUTON_ROUTINE finishes in the 15 s period", "%s: %u ms",
 	       AUTON_NAMES[AUTON_ROUTINE], t);
+}
+
+// Routine 8 (Wall Preload) is a straight line: it must end square to where it zeroed
+// at the wall, the scoring distance minus the back-off out, even with mismatched sides.
+// (The sim has no wall, so the squaring push itself is not modelled.)
+void test_wall_preload() {
+	std::printf("\n8c. wall preload (routine 8)\n");
+	for (const double gain : {1.0, 0.94}) {
+		fresh(gain, 1.0);
+		lift_home();
+		sim::place_robot(0.0, 0.0, 0.0);
+		const std::uint32_t t = run_auton_routine(8);
+		const Pose p = get_pose();  // relative to the zero taken after the wall push
+		char name[64];
+		std::snprintf(name, sizeof name, "wall preload straight (left gain %.2f)", gain);
+		expect(std::fabs(p.x) < 0.5 && std::fabs(p.heading) < 1.5 && std::fabs(p.y - -16.0) < 1.0 && t < 15000, name,
+		       "end (%.2f,%.2f) h %.2f, %u ms", p.x, p.y, p.heading, t);
+	}
 }
 
 // Extra probes beyond the brief: harsher conditions the robot will meet.
@@ -449,6 +468,40 @@ void test_driver_controls() {
 
 }  // namespace
 
+void test_motor_temp() {
+	std::printf("\n12. motor temperature readout\n");
+	expect(classify_temp(44.0, false) == TempLevel::Ok && classify_temp(45.0, false) == TempLevel::Warm &&
+	           classify_temp(55.0, false) == TempLevel::Hot && classify_temp(30.0, true) == TempLevel::Over &&
+	           classify_temp(NAN, false) == TempLevel::NoData,
+	       "temperature levels", "ok<45 warm<55 HOT, flag=OVER, no reading=--");
+
+	const int r0 = master.rumbles;
+	motor_temp_update(100000, true);  // first call: sample + first motor
+	const std::string first = master.rows[2];
+	motor_temp_update(101300, true);
+	const std::string second = master.rows[2];
+	expect(first == "LDrv1 30C ok   " && second == "LDrv2 30C ok   ", "cool motors cycle on row 2",
+	       "'%s' then '%s'", first.c_str(), second.c_str());
+
+	lift.sim_temp_c = {40.0, 57.0};  // arm motor 2 (port 6) overheats
+	motor_temp_update(102400, true);  // samples, buzzes the driver
+	motor_temp_update(103700, true);
+	const std::string hot1 = master.rows[2];
+	motor_temp_update(105000, true);
+	const std::string hot2 = master.rows[2];
+	expect(master.rumbles == r0 + 1 && hot1 == "Lift2 57C HOT! " && hot2 == hot1,
+	       "hot motor pinned on row 2 + one rumble", "'%s' '%s', rumbles %d", hot1.c_str(), hot2.c_str(),
+	       master.rumbles - r0);
+
+	std::string line;
+	for (int i = 0; i < 15; ++i) {
+		motor_temp_update(106300 + 1300 * i, true);
+		if (master.rows[2].size() > line.size()) line = master.rows[2];
+	}
+	expect(line.size() <= 15, "row fits the 15-char controller line", "'%s'", line.c_str());
+	lift.sim_temp_c = {};
+}
+
 int main() {
 	std::printf("=== sim tests: current src/ ===\n");
 	robot_init();
@@ -461,8 +514,10 @@ int main() {
 	test_lift();
 	test_autons();
 	test_fixed_routine();
+	test_wall_preload();
 	test_robustness();
 	test_motion_cancel();
 	test_driver_controls();
+	test_motor_temp();
 	return check::summary("current src");
 }

@@ -120,6 +120,15 @@ class MotorGroup {
 		return 1;
 	}
 	std::size_t size() const { return ports_.size(); }
+	double get_temperature(const std::uint8_t index = 0) const {
+		if (index >= ports_.size()) return PROS_ERR_F;
+		if (index < fault_.size() && fault_[index]) return PROS_ERR_F;
+		return index < sim_temp_c.size() ? sim_temp_c[index] : 30.0;
+	}
+	std::int32_t is_over_temp(const std::uint8_t index = 0) const {
+		if (index >= ports_.size() || (index < fault_.size() && fault_[index])) return PROS_ERR;
+		return index < sim_over_temp.size() && sim_over_temp[index] ? 1 : 0;
+	}
 
 	// ---- sim side
 	mutable std::int32_t command = 0;
@@ -129,6 +138,8 @@ class MotorGroup {
 	double sim_position_deg = 0.0;      // true shaft angle (motor degrees)
 	double sim_tick_deg = 0.0;          // encoder resolution; 0 = continuous
 	std::vector<bool> fault_;           // per-motor "unplugged" flags
+	std::vector<double> sim_temp_c;     // per-motor temperature (default 30 C)
+	std::vector<bool> sim_over_temp;    // per-motor over-temperature flag
 
    private:
 	double quantized() const {
@@ -178,7 +189,7 @@ class DigitalOut {
 };
 }  // namespace adi
 
-// ---------------------------------------------------------------- controller (inert)
+// ---------------------------------------------------------------- controller (inert; records output)
 class Controller {
    public:
 	explicit Controller(controller_id_e_t id) { (void)id; }
@@ -186,9 +197,21 @@ class Controller {
 	std::int32_t get_digital(controller_digital_e_t) { return 0; }
 	std::int32_t get_digital_new_press(controller_digital_e_t) { return 0; }
 	std::int32_t is_connected() { return 1; }
-	std::int32_t rumble(const char *) { return 1; }
+	std::int32_t rumble(const char *) {
+		++rumbles;
+		return 1;
+	}
 	template <typename... Params>
-	std::int32_t print(std::uint8_t, std::uint8_t, const char *, Params...) { return 1; }
+	std::int32_t print(std::uint8_t line, std::uint8_t col, const char *fmt, Params... args) {
+		(void)col;
+		char buf[64];
+		std::snprintf(buf, sizeof buf, fmt, args...);
+		if (line < 3) rows[line] = buf;
+		return 1;
+	}
+	// ---- sim side
+	int rumbles = 0;
+	std::string rows[3];
 };
 
 // ---------------------------------------------------------------- RTOS

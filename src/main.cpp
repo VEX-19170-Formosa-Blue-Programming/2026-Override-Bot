@@ -16,6 +16,7 @@
 #include "globals.h"
 #include "intake.h"
 #include "auton.h"
+#include "motor_temp.h"
 
 #include <algorithm>
 #include <array>
@@ -242,6 +243,10 @@ void opcontrol() {
 			const Pose p = get_pose();
 			pros::lcd::print(5, "Odom x: %.1f  y: %.1f", p.x, p.y);
 			last_lcd_update = now;
+		}
+		// Motor temperatures on controller row 2 + brain line 7 (overheat alarm).
+		else if (motor_temp_update(now, controller_free)) {
+			last_controller_print = now;
 		}
 
 		pros::delay(10);  // stick-to-motor latency; prints are time-gated above

@@ -104,8 +104,10 @@ const int DEBUG_TIMEOUT = 1000;  // Timeout in milliseconds for debug prints
 //   2 Quad+Tgl R    3 Quad+Tgl L
 //   4 AWP 2Goal R   5 AWP 2Goal L
 //   6 Skills 60s    7 Do Nothing  (use 7 when the partner's auton is better)
+//   8 Wall Preload: start with the intake flat on the wall, claw out, Pin gripped;
+//     drives straight out, scores the Pin, backs off. Set WALL_TO_GOAL_IN in auton.cpp.
 // (Names and order: AUTON_NAMES in src/auton.cpp. An out-of-range value runs Do Nothing.)
-extern const int AUTON_ROUTINE = 2;  // Quad + Toggle, R start tile
+extern const int AUTON_ROUTINE = 8;  // Wall Preload
 extern const std::uint32_t AUTON_PRACTICE_HOLD_MS = 1000;
 
 // ---------------------------------------
