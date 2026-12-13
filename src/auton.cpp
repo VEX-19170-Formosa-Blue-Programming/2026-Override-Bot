@@ -54,7 +54,8 @@ const std::array<const char *, NUM_AUTONS> AUTON_NAMES = {
 	"4 AWP 2Goal R",
 	"5 AWP 2Goal L",
 	"6 Skills 60s",
-	"7 Do Nothing"
+	"7 Do Nothing",
+	"8 Wall Preload"
 };
 
 namespace {
@@ -110,6 +111,17 @@ namespace AutonTuning {
 
 	// Chaining: back-offs hand over to the next turn this close to their target
 	constexpr double CHAIN_EXIT_IN              = 1.5;
+
+	// Routine 8 "Wall Preload". Start: intake (front) pressed flat on the Field
+	// Perimeter, claw facing out into the field, Preload Pin gripped, claw closed.
+	// MEASURE WALL_TO_GOAL_IN on the field: with the robot in that start position,
+	// the floor distance from the Pin in the claw to the centre of the Goal.
+	constexpr double WALL_TO_GOAL_IN            = 24.0;  // PLACEHOLDER: measure and replace
+	constexpr double WALL_GOAL_POWER            = 60.0;  // moderate: accuracy over speed
+	constexpr double WALL_BACK_OFF_IN           = 8.0;   // pull this far back toward the wall after scoring
+	constexpr int    WALL_SQUARE_POWER          = 30;    // gentle push into the wall to square up
+	constexpr std::uint32_t WALL_SQUARE_MS      = 300;
+	constexpr std::uint32_t WALL_SETTLE_MS      = 150;   // let the robot stop rocking before zeroing
 
 	// Skills safety: leave this much time to drive to the Midfield
 	constexpr std::uint32_t SKILLS_PARK_DEADLINE_MS = 52000;
@@ -244,6 +256,27 @@ void auton_safe_preload(double side_sign) {
 	turn_relative(-45.0 * side_sign, 90.0);
 }
 
+// Routine 8: Wall Preload. One straight line, no turns, every move settles
+// before the next (no chaining), so nothing can wander.
+//  1. Push the intake gently into the wall: the robot is now square to it, so a
+//     crooked placement is removed. Zero heading and position HERE.
+//  2. Drive claw-first straight out to the Goal, holding that heading; the arm
+//     rises to release height on the way.
+//  3. Open the claw (Pin drops onto the Goal), lift the arm clear.
+//  4. Pull back toward the wall and stop, touching neither the Goal nor the wall.
+void auton_wall_preload() {
+	drive_timed(WALL_SQUARE_POWER, WALL_SQUARE_POWER, WALL_SQUARE_MS);  // front (intake) into the wall
+	pros::delay(WALL_SETTLE_MS);
+	set_pose(0.0, 0.0, 0.0);  // heading 0 = square to the wall
+
+	approach_goal(WALL_TO_GOAL_IN, WALL_GOAL_POWER);
+	place_pin();
+
+	// Never back further than the robot came out (it must not reach the wall again).
+	const double back = std::min(WALL_BACK_OFF_IN, std::max(0.0, WALL_TO_GOAL_IN - 2.0));
+	drive_claw_first(-back, power(WALL_GOAL_POWER));
+}
+
 // Routines 2 & 3: Alliance Goal + Short Neutral Goal + Toggle.
 // side_sign mirrors every turn: +1 = "R" start tile, -1 = "L" start tile.
 void auton_quadrant_goal_and_toggle(double side_sign) {
@@ -350,6 +383,7 @@ std::uint32_t run_auton_routine(int index) {
 		case 5: auton_awp_two_goal_split(-1.0); break;
 		case 6: auton_skills(); break;
 		case AUTON_DO_NOTHING: break;
+		case 8: auton_wall_preload(); break;
 		default: auton_safe_preload(1.0); break;
 	}
 
