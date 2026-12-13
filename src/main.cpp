@@ -156,8 +156,11 @@ void autonomous() {
 
 void opcontrol() {
 	pros::lcd::set_text(3, "User-controlled mode initialized");
+	constexpr std::uint32_t CONTROLLER_PRINT_GAP_MS = 60;
 	std::uint32_t last_lcd_update = 0;
+	std::uint32_t last_controller_print = 0;
 	bool arm_calibration_warning_shown = false;
+	bool rumble_pending = false;
 	bool turbo_boost = true;
 	stop_lift();  // driver takes over from any automatic lift move
 
@@ -182,13 +185,17 @@ void opcontrol() {
 			}
 		}
 		if (master.get_digital_new_press(DIGITAL_Y)) {
-			master.rumble(".");
 			turbo_boost = !turbo_boost;
+			rumble_pending = true;  // sent below, through the controller rate limit
 		}
 
 		// Handle controller connection status
 		if (!master.is_connected()) {
+			// Stop everything, not just the drive: the last intake/lift command would
+			// otherwise keep running until the radio link comes back.
 			stop_drive();
+			control_intake(0);
+			control_lift(0);
 			pros::delay(20);
 			continue;
 		}
@@ -220,20 +227,33 @@ void opcontrol() {
 		control_intake(intake_power);
 		control_lift(lift_power, lower_arm);
 
-		if (!arm_calibration_warning_shown && !lift_limits_configured()) {
-			master.print(1, 0, "LIFT SENSOR ERR");
-			arm_calibration_warning_shown = true;
+		// The controller accepts one print per ~50 ms and silently drops the rest, so
+		// every controller print goes through this gap check.
+		const std::uint32_t now = pros::millis();
+		const bool controller_free = now - last_controller_print >= CONTROLLER_PRINT_GAP_MS;
+		if (controller_free && rumble_pending) {
+			master.rumble(".");
+			rumble_pending = false;
+			last_controller_print = now;
 		}
-
+		else if (controller_free && !arm_calibration_warning_shown && !lift_limits_configured()) {
+			// Only mark it shown once the controller actually accepted it.
+			arm_calibration_warning_shown = master.print(1, 0, "LIFT SENSOR ERR") == 1;
+			last_controller_print = now;
+		}
 		// Update diagnostics less often so LCD and controller radio are not flooded.
-		if (pros::millis() - last_lcd_update >= static_cast<std::uint32_t>(DEBUG_TIMEOUT)) {
-			master.print(0, 0, "Lift: %.2f deg", lift_rotation.get_position() / 100.0);
+		else if (controller_free && now - last_lcd_update >= static_cast<std::uint32_t>(DEBUG_TIMEOUT)) {
+			// Calibrated arm angle (0 = ground), the same value the lift controller uses.
+			const double lift_deg = get_lift_position();
+			if (std::isfinite(lift_deg)) master.print(0, 0, "Lift: %6.1f deg", lift_deg);
+			else master.print(0, 0, "Lift: SENSOR ERR  ");
+			last_controller_print = now;
 
 			pros::lcd::print(4, "IMU Hdg: %.1f  Rot: %.1f",
 			                 imu_sensor.get_heading(), imu_sensor.get_rotation());
 			const Pose p = get_pose();
 			pros::lcd::print(5, "Odom x: %.1f  y: %.1f", p.x, p.y);
-			last_lcd_update = pros::millis();
+			last_lcd_update = now;
 		}
 
 		pros::delay(20);
