@@ -19,51 +19,27 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 
 namespace {
 
 // ---------------------------------------
-// AUTONOMOUS SELECTOR (brain buttons, or controller arrows while disabled)
+// AUTONOMOUS: one fixed routine, no selector.
+// The routine is AUTON_ROUTINE in globals.cpp. On a field or competition switch it
+// runs when autonomous is enabled. In practice (nothing connected), hold A for
+// AUTON_PRACTICE_HOLD_MS to run it once; nothing moves at power-on.
 // ---------------------------------------
-// Written by the LCD-button task and the competition_initialize task: atomic.
-std::atomic<int> selected_auton{0};
-std::atomic<bool> auton_test_requested{false};  // set by the LCD task, consumed by opcontrol
 std::uint32_t last_auton_ms = 0;
 
-void update_auton_lcd() {
-	pros::lcd::set_text(0, "VEX V5 Override Auton");
-	pros::lcd::set_text(1, AUTON_NAMES[selected_auton]);
-	pros::lcd::set_text(2, "< Prev | Test | Next >");
+int auton_routine() {
+	return (AUTON_ROUTINE >= 0 && AUTON_ROUTINE < NUM_AUTONS) ? AUTON_ROUTINE : AUTON_DO_NOTHING;
 }
 
-void show_auton_on_controller() {
-	master.print(2, 0, "%-15s", AUTON_NAMES[selected_auton]);
-}
-
-void select_auton(int delta) {
-	int cur = selected_auton.load();
-	while (!selected_auton.compare_exchange_weak(cur, (cur + delta + NUM_AUTONS) % NUM_AUTONS)) {}
-	update_auton_lcd();
-	show_auton_on_controller();
-}
-
-void on_left_button() { select_auton(-1); }
-void on_right_button() { select_auton(1); }
-
-// Runs inside the LCD task, so only request the test here; opcontrol runs it.
-// (Running it here would fight opcontrol, which writes the motors every 20 ms.)
-void on_center_button() {
-	if (!pros::competition::is_connected()) {
-		auton_test_requested = true;
-	}
-}
-
-void run_auton_test() {
-	last_auton_ms = run_auton_routine(selected_auton);
-	pros::lcd::print(3, "Auton done: %lu ms", static_cast<unsigned long>(last_auton_ms));
+void show_auton_on_lcd() {
+	pros::lcd::set_text(0, "VEX V5 Override");
+	pros::lcd::print(1, "Auton: %s", AUTON_NAMES[auton_routine()]);
+	pros::lcd::set_text(2, "Practice: hold A 1s to run");
 }
 
 }  // namespace
@@ -92,11 +68,7 @@ void initialize() {
 	set_pose(0.0, 0.0, 0.0);
 	start_odometry();
 
-	pros::lcd::register_btn0_cb(on_left_button);
-	pros::lcd::register_btn1_cb(on_center_button);
-	pros::lcd::register_btn2_cb(on_right_button);
-	update_auton_lcd();
-	show_auton_on_controller();
+	show_auton_on_lcd();
 	if (!imu_ok) {
 		pros::lcd::set_text(6, "IMU FAIL: check port/cable");
 	}
@@ -111,26 +83,10 @@ void disabled() {
 	stop_lift();
 }
 
-// Runs while disabled on a field/competition switch: arrows on the controller
-// also pick the routine, so nobody has to reach the brain screen.
+// Runs while disabled on a field/competition switch. Nothing to choose any more:
+// the routine is fixed in globals.cpp.
 void competition_initialize() {
-	update_auton_lcd();
-	show_auton_on_controller();
-	int shown = selected_auton.load();
-	std::uint32_t last_print = pros::millis();
-	while (true) {
-		if (master.get_digital_new_press(DIGITAL_LEFT)) select_auton(-1);
-		if (master.get_digital_new_press(DIGITAL_RIGHT)) select_auton(1);
-		// The controller drops prints sent < 50 ms apart, so a brain-button change can
-		// be lost. Re-send until the controller is showing the current pick.
-		const int now = selected_auton.load();
-		if (now != shown && pros::millis() - last_print >= 60) {
-			show_auton_on_controller();
-			shown = now;
-			last_print = pros::millis();
-		}
-		pros::delay(20);
-	}
+	show_auton_on_lcd();
 }
 
 void autonomous() {
@@ -149,7 +105,7 @@ void autonomous() {
 	}
 
 	pros::lcd::set_text(3, "Auton running...");
-	last_auton_ms = run_auton_routine(selected_auton);
+	last_auton_ms = run_auton_routine(auton_routine());
 	pros::lcd::print(3, "Auton complete: %lu ms", static_cast<unsigned long>(last_auton_ms));
 }
 
@@ -161,6 +117,7 @@ void opcontrol() {
 	bool arm_calibration_warning_shown = false;
 	bool rumble_pending = false;
 	bool turbo_boost = true;
+	std::uint32_t a_held_since = 0;  // when A was first held (0 = not held); practice auton trigger
 	stop_lift();  // driver takes over from any automatic lift move
 
 	// Hold B to cancel a running test path (practice only: never fires on a
@@ -218,16 +175,24 @@ void opcontrol() {
 			continue;
 		}
 
-		// Allow quick auton test from controller when NOT on a competition switch (DIGITAL_A)
-		if (!pros::competition::is_connected()) {
-			// Read and clear in one step so a brain press that lands in between is not
-			// lost; both sources are consumed so one press never runs the test twice.
-			const bool brain_request = auton_test_requested.exchange(false);
-			const bool controller_request = master.get_digital_new_press(DIGITAL_A);
-			if (brain_request || controller_request) {
-				run_auton_test();
+		// Practice auton (never on a field or competition switch): hold A for
+		// AUTON_PRACTICE_HOLD_MS. A hold, not a tap, so a bumped button never moves
+		// the robot. Hold B to cancel it mid-run. Driver control resumes afterwards.
+		if (!pros::competition::is_connected() && master.get_digital(DIGITAL_A)) {
+			if (a_held_since == 0) a_held_since = pros::millis();
+			if (pros::millis() - a_held_since >= AUTON_PRACTICE_HOLD_MS) {
+				a_held_since = 0;
+				pros::lcd::set_text(3, "Practice auton running...");
+				master.rumble("-");
+				clear_motion_cancel();
+				last_auton_ms = run_auton_routine(auton_routine());
+				pros::lcd::print(3, "Auton done: %lu ms", static_cast<unsigned long>(last_auton_ms));
 				after_test();
+				while (master.get_digital(DIGITAL_A)) pros::delay(10);  // one run per hold
+				last_controller_print = pros::millis();
 			}
+		} else {
+			a_held_since = 0;
 		}
 
 		// Get user input
