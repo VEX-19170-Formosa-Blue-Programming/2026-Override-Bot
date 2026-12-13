@@ -27,7 +27,7 @@
 - On a field or competition switch it runs when autonomous is enabled. Nothing moves at power-on.
 - R / L routines are mirror images: pick by start tile, not alliance colour (the field is 180-degree symmetric).
 - **Routine 8, Wall Preload (current default):** intake side flat against the wall, claw facing out, Preload gripped, arm down. The robot pushes gently into the wall to square up, drives straight out claw-first `WALL_TO_GOAL_IN`, drops the Pin, backs off 8 in and stops. No turns.
-	- `WALL_TO_GOAL_IN` = 22 in, the same distance the team's original tested auton drove from the wall to the Alliance Goal. If the Pin lands short or long, adjust it in `src/auton.cpp`.
+	- `WALL_TO_GOAL_IN` = 22 in, the Alliance Goal distance the team's earlier auton used. That value was set for a starting tile, not this wall start, so it is a starting point: check it on the field (hold A for 1 s) and adjust it in `src/auton.cpp` if the Pin lands short or long.
 
 ## Motor Temperature Display
 - Controller row 2 cycles through every motor once per 1.2 s: `LDrv1 42C ok`.
