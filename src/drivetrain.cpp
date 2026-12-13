@@ -1,62 +1,302 @@
 /*
  * DRIVETRAIN FUNCTIONS
+ *
+ * Design notes (why the code looks like this):
+ *  - The robot keeps one TARGET heading. Turns move it, straight drives hold it.
+ *    A turn that finishes 1 deg short therefore does not make every later drive
+ *    1 deg off: the next drive steers back onto the intended line.
+ *  - Encoders are never tared during a motion. Every motion measures progress from
+ *    its own starting reading, so the odometry task always sees smooth deltas.
+ *  - Every motion ends on whichever comes first: settled, chained exit, stalled,
+ *    or a timeout scaled to how far it has to go.
  * */
 
 #include "drivetrain.h"
 #include "globals.h"
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace {
 
+constexpr std::uint32_t LOOP_MS = 10;
+constexpr std::uint32_t STALL_GRACE_MS = 300;  // ignore stall checks while the robot launches
+constexpr double RAD_PER_DEG = M_PI / 180.0;
+
+// ---------------------------------------
+// SHARED STATE
+// ---------------------------------------
+pros::Mutex pose_mutex;
+Pose pose;                     // guarded by pose_mutex
+double prev_left_in = NAN;     // odometry-task private
+double prev_right_in = NAN;
+double prev_heading = NAN;
+double heading_offset = 0.0;   // field heading = imu rotation * scale + offset
+double target_heading = 0.0;   // the heading straight drives hold
+double last_forward = 0.0;     // last forward command, so slew carries across chained motions
+
 double motor_degrees_to_inches(double motor_degrees) {
-	return (motor_degrees / (360.0 * DRIVE_GEAR_RATIO)) *
-		(M_PI * WHEEL_DIAMETER_INCHES);
+	return (motor_degrees / (360.0 * DRIVE_GEAR_RATIO)) * (M_PI * WHEEL_DIAMETER_INCHES);
+}
+
+// Average of every motor on one side. A motor that is unplugged (reading is not
+// finite) is skipped, so one bad cable no longer kills the whole autonomous.
+double side_inches(pros::MotorGroup &group) {
+	const std::vector<double> positions = group.get_position_all();
+	double sum = 0.0;
+	int count = 0;
+	for (const double p : positions) {
+		if (std::isfinite(p) && p != PROS_ERR_F) {
+			sum += p;
+			++count;
+		}
+	}
+	return count > 0 ? motor_degrees_to_inches(sum / count) : NAN;
 }
 
 double average_drive_inches() {
-	// Use only the 11W blue-cartridge main motor groups for encoder feedback
-	// so the 5.5W support motors' 200 RPM internal gearing cannot skew distance.
-	const double avg_deg =
-		(left_main_mg.get_position() + right_main_mg.get_position()) / 2.0;
-	return motor_degrees_to_inches(avg_deg);
+	// Only the 11W main motors: the 5.5W support motors have different internal gearing.
+	const double l = side_inches(left_main_mg);
+	const double r = side_inches(right_main_mg);
+	if (std::isfinite(l) && std::isfinite(r)) return (l + r) / 2.0;
+	if (std::isfinite(l)) return l;
+	return r;  // NAN if both sides are gone
 }
 
 double wrap_angle_180(double angle_deg) {
 	double wrapped = std::fmod(angle_deg + 180.0, 360.0);
-	if (wrapped < 0.0) {
-		wrapped += 360.0;
-	}
+	if (wrapped < 0.0) wrapped += 360.0;
 	return wrapped - 180.0;
 }
 
-bool imu_ready() {
-	if (imu_sensor.is_calibrating()) {
-		return false;
-	}
+// Continuous field heading (degrees, clockwise positive).
+double read_heading() {
+	if (imu_sensor.is_calibrating()) return NAN;
 	const double rot = imu_sensor.get_rotation();
-	return std::isfinite(rot);
+	if (!std::isfinite(rot) || rot == PROS_ERR_F) return NAN;
+	return rot * IMU_SCALE + heading_offset;
 }
 
-double compute_pid(double error, double dt, double kp, double ki, double kd,
-                   double max_integral_output, double &integral,
-                   double &previous_error, bool reset_integral_on_zero_cross = true) {
-	if (reset_integral_on_zero_cross &&
-		((error > 0.0 && previous_error < 0.0) || (error < 0.0 && previous_error > 0.0))) {
-		integral = 0.0;
+struct Pid {
+	double kp, ki, kd, max_integral_output, integral_zone;
+	double integral = 0.0;
+	double previous_error;
+
+	Pid(double kp_, double ki_, double kd_, double max_i_out, double izone, double first_error)
+		: kp(kp_), ki(ki_), kd(kd_), max_integral_output(max_i_out), integral_zone(izone),
+		  previous_error(first_error) {}  // first_error avoids a derivative kick on loop 1
+
+	double step(double error, double dt) {
+		// Integral only near the target, and cleared when the error crosses zero
+		// (so it cannot push the robot past the target after an overshoot).
+		if ((error > 0.0 && previous_error < 0.0) || (error < 0.0 && previous_error > 0.0) ||
+		    std::fabs(error) > integral_zone) {
+			integral = 0.0;
+		} else if (ki != 0.0) {
+			const double max_integral = max_integral_output / std::fabs(ki);
+			integral = std::clamp(integral + error * dt, -max_integral, max_integral);
+		}
+		const double derivative = (error - previous_error) / dt;
+		previous_error = error;
+		return kp * error + ki * integral + kd * derivative;
+	}
+};
+
+// Raise a non-zero command to at least `floor` so friction cannot stall the robot.
+double apply_min_power(double output, double floor) {
+	if (output == 0.0 || std::fabs(output) >= floor) return output;
+	return output > 0.0 ? floor : -floor;
+}
+
+std::uint32_t scaled_timeout(std::uint32_t requested, std::uint32_t base, double per_unit,
+                             double amount, std::uint32_t cap) {
+	if (requested > 0) return requested;
+	const double t = base + per_unit * std::fabs(amount);
+	return static_cast<std::uint32_t>(std::min<double>(t, cap));
+}
+
+void maybe_trigger(const MotionOptions &opts, double progress, bool &fired) {
+	if (!fired && opts.on_trigger && opts.trigger_at >= 0.0 && progress >= opts.trigger_at) {
+		fired = true;
+		opts.on_trigger();
+	}
+}
+
+// Runs the trigger if the motion ended before reaching it, so a required action
+// (e.g. "raise the lift") is never silently skipped.
+void flush_trigger(const MotionOptions &opts, bool &fired) {
+	if (!fired && opts.on_trigger && opts.trigger_at >= 0.0) {
+		fired = true;
+		opts.on_trigger();
+	}
+}
+
+// Core turn: drive the continuous heading to `target` (degrees).
+bool turn_to_continuous(double target, double default_power, const MotionOptions &opts) {
+	target_heading = target;  // even if the turn fails, later drives aim at the intended heading
+
+	const double start = read_heading();
+	if (!std::isfinite(start)) {
+		stop_drive();
+		return false;
 	}
 
-	if (ki != 0.0) {
-		const double max_integral = max_integral_output / std::fabs(ki);
-		integral = std::clamp(integral + error * dt, -max_integral, max_integral);
+	const double max_power = std::clamp(opts.max_power > 0.0 ? opts.max_power : default_power, 1.0, 127.0);
+	const std::uint32_t timeout = scaled_timeout(opts.timeout_ms, TURN_TIMEOUT_BASE_MS,
+	                                             TURN_TIMEOUT_MS_PER_DEGREE, target - start,
+	                                             TURN_PID_TIMEOUT_MS);
+
+	Pid pid(TURN_PID_KP, TURN_PID_KI, TURN_PID_KD, TURN_PID_MAX_INTEGRAL_OUTPUT,
+	        TURN_PID_INTEGRAL_ZONE_DEGREES, target - start);
+
+	const std::uint32_t start_time = pros::millis();
+	std::uint32_t previous_time = start_time;
+	std::uint32_t settled_since = 0, stalled_since = 0;
+	bool settling = false, stalling = false, fired = false;
+	double previous_heading = start;
+	last_forward = 0.0;
+
+	while (pros::millis() - start_time < timeout) {
+		const std::uint32_t now = pros::millis();
+		const double dt = std::max((now - previous_time) / 1000.0, 0.001);
+		previous_time = now;
+
+		const double heading = read_heading();
+		if (!std::isfinite(heading)) {
+			stop_drive();
+			return false;
+		}
+		const double error = target - heading;
+		const double rate = std::fabs(heading - previous_heading) / dt;
+		previous_heading = heading;
+		maybe_trigger(opts, std::fabs(heading - start), fired);
+
+		// Chained exit: hand off to the next motion while still rotating.
+		if (opts.exit_early > 0.0 && std::fabs(error) <= opts.exit_early) {
+			flush_trigger(opts, fired);
+			return true;
+		}
+
+		if (std::fabs(error) <= TURN_TOLERANCE_DEGREES) {
+			stop_drive();
+			pid.previous_error = error;
+			if (!settling) {
+				settled_since = now;
+				settling = true;
+			} else if (now - settled_since >= TURN_PID_SETTLE_TIME_MS) {
+				flush_trigger(opts, fired);
+				return true;
+			}
+		} else {
+			settling = false;
+			double out = std::clamp(pid.step(error, dt), -max_power, max_power);
+			out = apply_min_power(out, TURN_MIN_POWER);
+			const int power = static_cast<int>(std::lround(out));
+			set_drive_power(power, -power);
+
+			// Stall: not rotating although we are commanding it to.
+			if (now - start_time > STALL_GRACE_MS && rate < STALL_SPEED_DEGREES_PER_SEC) {
+				if (!stalling) {
+					stalled_since = now;
+					stalling = true;
+				} else if (now - stalled_since >= STALL_TIME_MS) {
+					break;
+				}
+			} else {
+				stalling = false;
+			}
+		}
+		pros::delay(LOOP_MS);
 	}
 
-	const double derivative = (error - previous_error) / dt;
-	previous_error = error;
-	return kp * error + ki * integral + kd * derivative;
+	stop_drive();
+	flush_trigger(opts, fired);
+	return false;
 }
 
 }  // namespace
+
+// =======================================
+// ODOMETRY
+// =======================================
+
+void odom_step() {
+	const double l = side_inches(left_main_mg);
+	const double r = side_inches(right_main_mg);
+	const double h = read_heading();
+	if (!std::isfinite(h)) return;
+
+	// Fall back to the other side if one side lost every encoder.
+	const double left = std::isfinite(l) ? l : r;
+	const double right = std::isfinite(r) ? r : l;
+	if (!std::isfinite(left) || !std::isfinite(right)) return;
+
+	if (!std::isfinite(prev_left_in)) {
+		prev_left_in = left;
+		prev_right_in = right;
+		prev_heading = h;
+		return;
+	}
+
+	const double d_center = ((left - prev_left_in) + (right - prev_right_in)) / 2.0;
+	// Use the average heading over the step (second-order accurate on arcs).
+	const double mid_heading = (h + prev_heading) / 2.0 * RAD_PER_DEG;
+	prev_left_in = left;
+	prev_right_in = right;
+	prev_heading = h;
+
+	pose_mutex.take();
+	pose.x += d_center * std::sin(mid_heading);
+	pose.y += d_center * std::cos(mid_heading);
+	pose.heading = h;
+	pose_mutex.give();
+}
+
+void start_odometry() {
+	static bool started = false;
+	if (started) return;
+	started = true;
+	pros::Task odom_task([] {
+		while (true) {
+			odom_step();
+			pros::delay(LOOP_MS);
+		}
+	}, "odometry");
+}
+
+void set_pose(double x, double y, double heading_deg) {
+	pose_mutex.take();
+	const double rot = imu_sensor.get_rotation();
+	if (std::isfinite(rot) && rot != PROS_ERR_F) {
+		heading_offset = heading_deg - rot * IMU_SCALE;
+	}
+	pose.x = x;
+	pose.y = y;
+	pose.heading = heading_deg;
+	prev_heading = heading_deg;
+	pose_mutex.give();
+	target_heading = heading_deg;
+}
+
+Pose get_pose() {
+	pose_mutex.take();
+	const Pose copy = pose;
+	pose_mutex.give();
+	return copy;
+}
+
+double get_target_heading() {
+	return target_heading;
+}
+
+void sync_target_heading() {
+	const double h = read_heading();
+	if (std::isfinite(h)) target_heading = h;
+}
+
+// =======================================
+// LOW LEVEL
+// =======================================
 
 void set_drive_power(int left_power, int right_power) {
 	const int clamped_left = std::clamp(left_power, -127, 127);
@@ -71,6 +311,8 @@ void set_drive_power(int left_power, int right_power) {
 
 // Arcade control scheme
 void arcade_drive_offset(float dir, float turn, float speed) {
+	if (std::fabs(dir) <= DRIVER_DEADBAND) dir = 0.0f;
+	if (std::fabs(turn) <= DRIVER_DEADBAND) turn = 0.0f;
 	const float left_power = std::clamp((dir + turn) * speed, -127.0f, 127.0f);
 	const float right_power = std::clamp((dir - turn) * speed, -127.0f, 127.0f);
 	set_drive_power(static_cast<int>(std::lround(left_power)),
@@ -78,119 +320,11 @@ void arcade_drive_offset(float dir, float turn, float speed) {
 }
 
 void stop_drive() {
+	last_forward = 0.0;
 	left_main_mg.brake();
 	right_main_mg.brake();
 	support_left.brake();
 	support_right.brake();
-}
-
-bool turn_to_angle(double target_heading_deg, double max_power) {
-	if (!imu_ready()) {
-		stop_drive();
-		return false;
-	}
-
-	double integral = 0.0;
-	double previous_error = wrap_angle_180(target_heading_deg - imu_sensor.get_heading());
-
-	std::uint32_t previous_time = pros::millis();
-	const std::uint32_t start_time = previous_time;
-	std::uint32_t settled_since = 0;
-	bool settling = false;
-
-	while (pros::millis() - start_time < TURN_PID_TIMEOUT_MS) {
-		const std::uint32_t now = pros::millis();
-		const double dt = std::max((now - previous_time) / 1000.0, 0.001);
-		previous_time = now;
-
-		const double current_heading = imu_sensor.get_heading();
-		if (!std::isfinite(current_heading)) {
-			stop_drive();
-			return false;
-		}
-
-		const double error = wrap_angle_180(target_heading_deg - current_heading);
-		if (std::fabs(error) <= TURN_TOLERANCE_DEGREES) {
-			stop_drive();
-			previous_error = error;
-			if (!settling) {
-				settled_since = now;
-				settling = true;
-			} else if (now - settled_since >= TURN_PID_SETTLE_TIME_MS) {
-				stop_drive();
-				return true;
-			}
-		} else {
-			settling = false;
-			const double turn_output = std::clamp(
-				compute_pid(error, dt, TURN_PID_KP, TURN_PID_KI, TURN_PID_KD,
-				            TURN_PID_MAX_INTEGRAL_OUTPUT, integral, previous_error),
-				-max_power, max_power);
-
-			const int power = static_cast<int>(std::lround(turn_output));
-			set_drive_power(power, -power);
-		}
-
-		pros::delay(10);
-	}
-
-	stop_drive();
-	return false;
-}
-
-bool turn_relative(double delta_degrees, double max_power) {
-	if (!imu_ready()) {
-		stop_drive();
-		return false;
-	}
-
-	const double target_rotation = imu_sensor.get_rotation() + delta_degrees;
-	double integral = 0.0;
-	double previous_error = delta_degrees;
-
-	std::uint32_t previous_time = pros::millis();
-	const std::uint32_t start_time = previous_time;
-	std::uint32_t settled_since = 0;
-	bool settling = false;
-
-	while (pros::millis() - start_time < TURN_PID_TIMEOUT_MS) {
-		const std::uint32_t now = pros::millis();
-		const double dt = std::max((now - previous_time) / 1000.0, 0.001);
-		previous_time = now;
-
-		const double current_rotation = imu_sensor.get_rotation();
-		if (!std::isfinite(current_rotation)) {
-			stop_drive();
-			return false;
-		}
-
-		const double error = target_rotation - current_rotation;
-		if (std::fabs(error) <= TURN_TOLERANCE_DEGREES) {
-			stop_drive();
-			previous_error = error;
-			if (!settling) {
-				settled_since = now;
-				settling = true;
-			} else if (now - settled_since >= TURN_PID_SETTLE_TIME_MS) {
-				stop_drive();
-				return true;
-			}
-		} else {
-			settling = false;
-			const double turn_output = std::clamp(
-				compute_pid(error, dt, TURN_PID_KP, TURN_PID_KI, TURN_PID_KD,
-				            TURN_PID_MAX_INTEGRAL_OUTPUT, integral, previous_error),
-				-max_power, max_power);
-
-			const int power = static_cast<int>(std::lround(turn_output));
-			set_drive_power(power, -power);
-		}
-
-		pros::delay(10);
-	}
-
-	stop_drive();
-	return false;
 }
 
 void drive_timed(int left_power, int right_power, std::uint32_t duration_ms) {
@@ -199,195 +333,193 @@ void drive_timed(int left_power, int right_power, std::uint32_t duration_ms) {
 	stop_drive();
 }
 
+// =======================================
+// TURNS
+// =======================================
 
-bool drive_forward_inches(double inches, double max_power) {
-
-    constexpr double MAX_HEADING_CORRECTION = 30.0;
-    constexpr double HEADING_TOLERANCE = 2.0;
-
-    // Validate inputs and IMU
-    if (!std::isfinite(inches) ||
-        !std::isfinite(max_power) ||
-        max_power < 1.0 ||
-        !imu_ready()) {
-        stop_drive();
-        return false;
-    }
-
-    // Respect the VEX motor command range
-    const int power_limit = static_cast<int>(
-        std::clamp(max_power, 1.0, 127.0)
-    );
-
-    // Reset main motor encoders
-    left_main_mg.tare_position();
-    right_main_mg.tare_position();
-
-    // Remember original heading
-    const double target_heading = imu_sensor.get_rotation();
-
-    if (!std::isfinite(target_heading)) {
-        stop_drive();
-        return false;
-    }
-
-    // PID state variables
-    double integral = 0.0;
-    double previous_error = inches;
-    double previous_heading_error = 0.0;
-
-    // Timing variables
-    std::uint32_t previous_time = pros::millis();
-    const std::uint32_t start_time = previous_time;
-
-    std::uint32_t settled_since = 0;
-    bool settling = false;
-
-    while (pros::millis() - start_time < DRIVE_PID_TIMEOUT_MS) {
-
-        const std::uint32_t now = pros::millis();
-
-        const double dt = std::max(
-            (now - previous_time) / 1000.0,
-            0.001
-        );
-
-        previous_time = now;
-
-        // Read drivetrain position in inches
-        const double position = average_drive_inches();
-        const double heading = imu_sensor.get_rotation();
-
-        // Sensor validation
-        if (!std::isfinite(position) ||
-            !std::isfinite(heading)) {
-            stop_drive();
-            return false;
-        }
-
-        // Calculate errors
-        const double error = inches - position;
-        const double heading_error = target_heading - heading;
-
-        // Check settling conditions
-        const bool distance_settled =
-            std::fabs(error) <= DRIVE_TOLERANCE_INCHES;
-
-        const bool heading_settled =
-            std::fabs(heading_error) <= HEADING_TOLERANCE;
-
-        // Both distance and heading must settle
-        if (distance_settled && heading_settled) {
-
-            stop_drive();
-
-            integral = 0.0;
-            previous_error = error;
-            previous_heading_error = heading_error;
-
-            if (!settling) {
-                settled_since = now;
-                settling = true;
-            }
-
-            if (now - settled_since >= DRIVE_PID_SETTLE_TIME_MS) {
-                return true;
-            }
-
-            pros::delay(10);
-            continue;
-        }
-
-        settling = false;
-
-        // Distance PID
-        double forward = 0.0;
-
-        if (!distance_settled) {
-            forward = compute_pid(
-                error,
-                dt,
-                DRIVE_PID_KP,
-                DRIVE_PID_KI,
-                DRIVE_PID_KD,
-                DRIVE_PID_MAX_INTEGRAL_OUTPUT,
-                integral,
-                previous_error
-            );
-        } else {
-            // Allow heading correction without forward movement
-            integral = 0.0;
-            previous_error = error;
-        }
-
-        // Heading PD
-        const double heading_derivative =
-            (heading_error - previous_heading_error) / dt;
-
-        previous_heading_error = heading_error;
-
-        double correction =
-            HEADING_PID_KP * heading_error +
-            HEADING_PID_KD * heading_derivative;
-
-        // Limit heading correction
-        const double correction_limit = std::min(
-            MAX_HEADING_CORRECTION,
-            static_cast<double>(power_limit)
-        );
-
-        correction = std::clamp(
-            correction,
-            -correction_limit,
-            correction_limit
-        );
-
-        // Combine distance PID and heading PD
-        double left_power = forward + correction;
-        double right_power = forward - correction;
-
-        // Validate PID outputs
-        if (!std::isfinite(left_power) ||
-            !std::isfinite(right_power)) {
-            stop_drive();
-            return false;
-        }
-
-        // Proportional power normalization
-        const double peak = std::max(
-            std::fabs(left_power),
-            std::fabs(right_power)
-        );
-
-        if (peak > power_limit) {
-
-            const double scale = power_limit / peak;
-
-            left_power *= scale;
-            right_power *= scale;
-        }
-
-        // Final hard power limit
-        const int left_command = std::clamp(
-            static_cast<int>(std::lround(left_power)),
-            -power_limit,
-            power_limit
-        );
-
-        const int right_command = std::clamp(
-            static_cast<int>(std::lround(right_power)),
-            -power_limit,
-            power_limit
-        );
-
-        // Apply power to main and support motors
-        set_drive_power(left_command, right_command);
-
-        pros::delay(10);
-    }
-
-    // Timeout
-    stop_drive();
-    return false;
+bool turn_to_angle(double target_heading_deg, const MotionOptions &opts) {
+	const double current = read_heading();
+	if (!std::isfinite(current)) {
+		stop_drive();
+		return false;
+	}
+	// Shortest way round to the requested field heading.
+	return turn_to_continuous(current + wrap_angle_180(target_heading_deg - current),
+	                          TURN_PID_MAX_POWER, opts);
 }
 
+bool turn_to_angle(double target_heading_deg, double max_power) {
+	MotionOptions opts;
+	opts.max_power = max_power;
+	return turn_to_angle(target_heading_deg, opts);
+}
+
+// Relative to the TARGET heading, not the measured one, so turn errors do not add up.
+bool turn_relative(double delta_degrees, const MotionOptions &opts) {
+	return turn_to_continuous(target_heading + delta_degrees, TURN_PID_MAX_POWER, opts);
+}
+
+bool turn_relative(double delta_degrees, double max_power) {
+	MotionOptions opts;
+	opts.max_power = max_power;
+	return turn_relative(delta_degrees, opts);
+}
+
+bool turn_to_point(double x, double y, bool reverse, const MotionOptions &opts) {
+	const Pose p = get_pose();
+	double angle = std::atan2(x - p.x, y - p.y) / RAD_PER_DEG;
+	if (reverse) angle += 180.0;
+	return turn_to_angle(angle, opts);
+}
+
+// =======================================
+// STRAIGHT DRIVE
+// =======================================
+
+bool drive_distance(double inches, const MotionOptions &opts) {
+	const double max_power_in = opts.max_power > 0.0 ? opts.max_power : DRIVE_PID_MAX_POWER;
+	const double start_pos = average_drive_inches();
+	const double hold_heading = target_heading;
+
+	if (!std::isfinite(inches) || !std::isfinite(max_power_in) ||
+	    !std::isfinite(start_pos) || !std::isfinite(read_heading())) {
+		stop_drive();
+		return false;
+	}
+
+	const double power_limit = std::clamp(max_power_in, 1.0, 127.0);
+	const std::uint32_t timeout = scaled_timeout(opts.timeout_ms, DRIVE_TIMEOUT_BASE_MS,
+	                                             DRIVE_TIMEOUT_MS_PER_INCH, inches,
+	                                             DRIVE_PID_TIMEOUT_MS);
+	const double direction = inches >= 0.0 ? 1.0 : -1.0;
+
+	Pid pid(DRIVE_PID_KP, DRIVE_PID_KI, DRIVE_PID_KD, DRIVE_PID_MAX_INTEGRAL_OUTPUT,
+	        DRIVE_PID_INTEGRAL_ZONE_INCHES, inches);
+	double previous_heading_error = 0.0;
+	bool first_loop = true;
+
+	const std::uint32_t start_time = pros::millis();
+	std::uint32_t previous_time = start_time;
+	std::uint32_t settled_since = 0, stalled_since = 0;
+	bool settling = false, stalling = false, fired = false;
+	double previous_position = 0.0;
+
+	while (pros::millis() - start_time < timeout) {
+		const std::uint32_t now = pros::millis();
+		const double dt = std::max((now - previous_time) / 1000.0, 0.001);
+		previous_time = now;
+
+		const double raw = average_drive_inches();
+		const double heading = read_heading();
+		if (!std::isfinite(raw) || !std::isfinite(heading)) {
+			stop_drive();
+			return false;
+		}
+
+		const double position = raw - start_pos;
+		const double error = inches - position;
+		const double heading_error = hold_heading - heading;
+		const double speed = std::fabs(position - previous_position) / dt;
+		previous_position = position;
+		maybe_trigger(opts, position * direction, fired);
+
+		// Chained exit: within the band, or already past the target.
+		if (opts.exit_early > 0.0 &&
+		    (std::fabs(error) <= opts.exit_early || error * direction < 0.0)) {
+			flush_trigger(opts, fired);
+			return true;
+		}
+
+		const bool distance_settled = std::fabs(error) <= DRIVE_TOLERANCE_INCHES;
+		const bool heading_settled = std::fabs(heading_error) <= 2.0;
+
+		if (distance_settled && heading_settled) {
+			stop_drive();
+			pid.integral = 0.0;
+			pid.previous_error = error;
+			previous_heading_error = heading_error;
+			if (!settling) {
+				settled_since = now;
+				settling = true;
+			}
+			if (now - settled_since >= DRIVE_PID_SETTLE_TIME_MS) {
+				flush_trigger(opts, fired);
+				return true;
+			}
+			pros::delay(LOOP_MS);
+			continue;
+		}
+		settling = false;
+
+		// Distance PID (+ friction floor + launch slew)
+		double forward = 0.0;
+		if (!distance_settled) {
+			forward = apply_min_power(pid.step(error, dt), DRIVE_MIN_POWER);
+			forward = std::clamp(forward, -power_limit, power_limit);
+			if (std::fabs(forward) > std::fabs(last_forward)) {
+				forward = std::clamp(forward, last_forward - DRIVE_SLEW_PER_10MS,
+				                     last_forward + DRIVE_SLEW_PER_10MS);
+			}
+		} else {
+			pid.integral = 0.0;
+			pid.previous_error = error;
+		}
+		last_forward = forward;
+
+		// Heading PD (no derivative on the first loop: there is no previous sample yet)
+		const double heading_derivative = first_loop ? 0.0 : (heading_error - previous_heading_error) / dt;
+		previous_heading_error = heading_error;
+		first_loop = false;
+		const double correction_limit = std::min<double>(HEADING_MAX_CORRECTION, power_limit);
+		const double correction = std::clamp(
+			HEADING_PID_KP * heading_error + HEADING_PID_KD * heading_derivative,
+			-correction_limit, correction_limit);
+
+		double left_power = forward + correction;
+		double right_power = forward - correction;
+		const double peak = std::max(std::fabs(left_power), std::fabs(right_power));
+		if (peak > power_limit) {
+			const double scale = power_limit / peak;
+			left_power *= scale;
+			right_power *= scale;
+		}
+		set_drive_power(static_cast<int>(std::lround(left_power)),
+		                static_cast<int>(std::lround(right_power)));
+
+		// Stall: pushing but not moving (wall, Goal, another robot).
+		if (now - start_time > STALL_GRACE_MS && !distance_settled &&
+		    speed < STALL_SPEED_INCHES_PER_SEC) {
+			if (!stalling) {
+				stalled_since = now;
+				stalling = true;
+			} else if (now - stalled_since >= STALL_TIME_MS) {
+				break;
+			}
+		} else {
+			stalling = false;
+		}
+
+		pros::delay(LOOP_MS);
+	}
+
+	stop_drive();
+	flush_trigger(opts, fired);
+	return false;
+}
+
+bool drive_forward_inches(double inches, double max_power) {
+	MotionOptions opts;
+	opts.max_power = max_power;
+	return drive_distance(inches, opts);
+}
+
+bool drive_to_point(double x, double y, bool reverse, const MotionOptions &opts) {
+	MotionOptions turn_opts;
+	turn_opts.max_power = TURN_PID_MAX_POWER;
+	if (!turn_to_point(x, y, reverse, turn_opts)) {
+		// Keep going: a turn that ended a little short is still worth driving.
+	}
+	const Pose p = get_pose();
+	const double distance = std::hypot(x - p.x, y - p.y);
+	return drive_distance(reverse ? -distance : distance, opts);
+}

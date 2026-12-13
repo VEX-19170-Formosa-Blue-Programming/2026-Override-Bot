@@ -3,11 +3,67 @@
 #include "globals.h"
 #include "main.h"
 #include <cstdint>
+#include <functional>
 
+// ---------------------------------------
+// POSE (odometry from drive encoders + IMU)
+// Field frame set by set_pose(): x = right, y = forward, heading 0 = +y,
+// heading increases clockwise (same sign as the V5 IMU). Units: inches, degrees.
+// ---------------------------------------
+struct Pose {
+	double x = 0.0;
+	double y = 0.0;
+	double heading = 0.0;  // continuous (not wrapped), degrees
+};
+
+void start_odometry();          // starts the background tracking task (call once in initialize)
+void odom_step();               // one tracking update; the task calls this every 10 ms
+void set_pose(double x, double y, double heading_deg);
+Pose get_pose();
+
+// ---------------------------------------
+// MOTION OPTIONS
+// ---------------------------------------
+struct MotionOptions {
+	double max_power = -1.0;       // <0 means use the default for the motion type
+	std::uint32_t timeout_ms = 0;  // 0 means auto-scale with distance/angle
+	// Motion chaining: if > 0, the motion returns as soon as the error is inside
+	// this band WITHOUT braking, so the next motion starts with the robot rolling.
+	double exit_early = 0.0;
+	// Optional event: once `trigger_at` inches (drives) or degrees (turns) of
+	// progress have been made, `on_trigger` runs once (e.g. start the lift).
+	double trigger_at = -1.0;
+	std::function<void()> on_trigger = nullptr;
+};
+
+// ---------------------------------------
+// DRIVE API
+// ---------------------------------------
 void arcade_drive_offset(float dir, float turn, float speed);  // Arcade movement scheme
 void set_drive_power(int left_power, int right_power);
 void stop_drive();
+
+// Straight drive holding the robot's TARGET heading (not wherever it happens to point).
 bool drive_forward_inches(double inches, double max_power = DRIVE_PID_MAX_POWER);
+bool drive_distance(double inches, const MotionOptions &opts);
+
+// Turns. The target heading is tracked, so small errors never accumulate.
 bool turn_to_angle(double target_heading_deg, double max_power = TURN_PID_MAX_POWER);
+bool turn_to_angle(double target_heading_deg, const MotionOptions &opts);
 bool turn_relative(double delta_degrees, double max_power = TURN_PID_MAX_POWER);
+bool turn_relative(double delta_degrees, const MotionOptions &opts);
+
+// Point targeting with odometry.
+bool turn_to_point(double x, double y, bool reverse = false,
+                   const MotionOptions &opts = MotionOptions{});
+bool drive_to_point(double x, double y, bool reverse = false,
+                    const MotionOptions &opts = MotionOptions{});
+
+// Open-loop drive (for pushing toggles / walls). Keeps the target heading unchanged.
 void drive_timed(int left_power, int right_power, std::uint32_t duration_ms);
+
+// The heading every straight drive holds. Turns update it; set_pose resets it.
+double get_target_heading();
+// Make the target heading equal the measured heading (call after the driver has
+// moved the robot by hand, before running a test motion).
+void sync_target_heading();

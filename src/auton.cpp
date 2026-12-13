@@ -1,0 +1,287 @@
+/*
+ * AUTONOMOUS ROUTINES (VEX V5RC OVERRIDE 2026-2027)
+ *
+ * Rules that shape these routines (manual v2.2):
+ *  <SC8> AWP: >= 6 Pin Halves scored, >= 2 Goals with >= 2 Halves each (own side of
+ *        the Autonomous Line), NEITHER robot touching the Field Perimeter at the end.
+ *  <SC4> A Toggle only counts if no robot is touching it when auton ends.
+ *  <SG7> Never touch tiles / objects / elements on the opponent's side of the line.
+ *  <SG6> Possess at most 1 Pin + 1 Cup.
+ *
+ * Speed-ups compared with the old routines:
+ *  - The lift moves in the background while the robot drives and turns.
+ *  - The robot backs away as soon as the claw has cleared the Pin, instead of
+ *    waiting for the arm to reach the top.
+ *  - Back-off moves are chained (no brake + settle) straight into the next turn.
+ *  - Turns are measured from the intended heading, so errors no longer add up.
+ *  - Motions that are blocked end early (stall detection) instead of timing out.
+ * */
+
+#include "auton.h"
+#include "drivetrain.h"
+#include "globals.h"
+#include "intake.h"
+
+#include <cmath>
+#include <cstdio>
+
+const std::array<const char *, NUM_AUTONS> AUTON_NAMES = {
+	"0: Safe Preload",
+	"1: Red Quad+Toggle",
+	"2: Blue Quad+Toggle",
+	"3: AWP 2-Goal Fast",
+	"4: Skills (60s)",
+	"5: Do Nothing"
+};
+
+namespace {
+
+// ---------------------------------------
+// TUNING: distances (inches), angles (degrees), lift heights (degrees), times (ms)
+// ---------------------------------------
+namespace AutonTuning {
+	// Step 1: Alliance Goal (Preload score)
+	constexpr double TO_ALLIANCE_GOAL_IN        = 22.0;
+	constexpr double BACK_FROM_ALLIANCE_GOAL_IN = -10.0;
+
+	// Step 2: Pickup nearby Quadrant Pin
+	constexpr double TURN_TO_QUADRANT_PIN_DEG   = 48.0;
+	constexpr double TO_QUADRANT_PIN_IN         = 18.0;
+
+	// Step 3: Quadrant Short Neutral Goal
+	constexpr double TURN_TO_SHORT_GOAL_DEG     = 42.0;
+	constexpr double TO_SHORT_GOAL_IN           = 16.0;
+	constexpr double BACK_FROM_SHORT_GOAL_IN    = -10.0;
+
+	// Step 4: Second Quadrant Pin -> Short Neutral Goal (2+ Pin Halves per Goal <SC8>)
+	constexpr double TURN_TO_SECOND_PIN_DEG     = -65.0;
+	constexpr double TO_SECOND_PIN_IN           = 16.0;
+	constexpr double TO_SHORT_GOAL_RETURN_IN    = 14.0;
+
+	// Step 5: Quadrant Toggle on Field Perimeter
+	constexpr double TURN_TO_TOGGLE_DEG         = -90.0;
+	constexpr double TO_TOGGLE_IN               = 20.0;
+	constexpr double CLEAR_PERIMETER_IN         = -9.0;  // Must end clear of Toggle & Perimeter
+
+	// Lift heights
+	constexpr double LIFT_GROUND_DEG            = 0.0;
+	constexpr double LIFT_PLACE_DEG             = 12.0;  // height the Pin is released at
+	constexpr double LIFT_CARRY_DEG             = 45.0;  // travel height with a Pin
+	constexpr double LIFT_CLEAR_DEG             = 25.0;  // claw is off the Pin above this: safe to back away
+
+	// Manipulator timings
+	constexpr std::uint32_t INTAKE_SPIN_MS      = 450;
+	constexpr std::uint32_t OUTTAKE_PLACE_MS    = 350;
+	constexpr std::uint32_t LIFT_CLEAR_TIMEOUT_MS = 800;
+
+	// Chaining: back-offs hand over to the next turn this close to their target
+	constexpr double CHAIN_EXIT_IN              = 1.5;
+
+	// Skills safety: leave this much time to drive to the Midfield
+	constexpr std::uint32_t SKILLS_PARK_DEADLINE_MS = 52000;
+}  // namespace AutonTuning
+
+using namespace AutonTuning;
+
+std::uint32_t auton_start_ms = 0;
+
+std::uint32_t elapsed_ms() {
+	return pros::millis() - auton_start_ms;
+}
+
+// Wait until the arm is above `deg` (or timeout). Lets the robot leave a Goal the
+// moment the claw is clear, instead of waiting for the whole lift move.
+void wait_lift_above(double deg, std::uint32_t timeout_ms) {
+	const std::uint32_t start = pros::millis();
+	while (pros::millis() - start < timeout_ms) {
+		const double p = get_lift_position();
+		if (!std::isfinite(p) || p >= deg) return;
+		pros::delay(10);
+	}
+}
+
+MotionOptions power(double max_power) {
+	MotionOptions o;
+	o.max_power = max_power;
+	return o;
+}
+
+MotionOptions chained(double max_power) {
+	MotionOptions o;
+	o.max_power = max_power;
+	o.exit_early = CHAIN_EXIT_IN;
+	return o;
+}
+
+// ---------------------------------------
+// MANIPULATOR HELPERS
+// ---------------------------------------
+
+// Robot is at the Goal. Lower to release height, open, push the Pin off, and
+// start raising. Returns once the claw is clear, with the arm still rising.
+void place_pin() {
+	lift_to_position(LIFT_PLACE_DEG);  // usually already there (set during the approach)
+	set_claw(false);
+	control_intake(-127);
+	pros::delay(OUTTAKE_PLACE_MS);
+	control_intake(0);
+	lift_set_target(LIFT_CARRY_DEG);
+	wait_lift_above(LIFT_CLEAR_DEG, LIFT_CLEAR_TIMEOUT_MS);
+}
+
+// Drive `drive_in` into a Pin with the arm down and intake running, clamp it, and
+// start lifting to carry height in the background.
+void grab_pin(double drive_in, double max_power = 75.0) {
+	set_claw(false);
+	lift_set_target(LIFT_GROUND_DEG);
+	control_intake(127);
+	drive_distance(drive_in, power(max_power));
+	lift_wait(600);  // normally already down: the arm lowered during the drive
+	pros::delay(INTAKE_SPIN_MS);
+	set_claw(true);
+	control_intake(30);  // light hold so the Pin stays seated (<SG6>: max 1 Pin + 1 Cup)
+	lift_set_target(LIFT_CARRY_DEG);
+}
+
+// Drive to a Goal; the arm moves to release height on the way.
+void approach_goal(double drive_in, double max_power) {
+	lift_set_target(LIFT_PLACE_DEG);
+	drive_distance(drive_in, power(max_power));
+}
+
+// Push the Toggle over, then back off so neither the Toggle (<SC4>) nor the
+// Perimeter (<SC8>) is touched when auton ends.
+void flip_toggle() {
+	drive_timed(75, 75, 300);  // bump the toggle
+	drive_timed(40, 40, 150);  // keep pressure to finish the flip
+	drive_distance(-6.0, power(80.0));
+}
+
+// ---------------------------------------
+// ROUTINES
+// ---------------------------------------
+
+// Routine 0: preload only. Lowest risk.
+void auton_safe_preload() {
+	turn_relative(45.0, 90.0);
+	approach_goal(TO_ALLIANCE_GOAL_IN, 80.0);
+	place_pin();
+	drive_distance(CLEAR_PERIMETER_IN, chained(80.0));
+	turn_relative(-45.0, 90.0);
+}
+
+// Routines 1 & 2: Alliance Goal + Short Neutral Goal + Toggle.
+// side_sign mirrors every turn (+1 / -1).
+void auton_quadrant_goal_and_toggle(double side_sign) {
+	// 1. Preload onto the Alliance Goal
+	approach_goal(TO_ALLIANCE_GOAL_IN, 85.0);
+	place_pin();
+	drive_distance(BACK_FROM_ALLIANCE_GOAL_IN, chained(85.0));
+
+	// 2. Collect the nearby Quadrant Pin (staying behind the Autonomous Line <SG7>)
+	turn_relative(TURN_TO_QUADRANT_PIN_DEG * side_sign);
+	grab_pin(TO_QUADRANT_PIN_IN, 75.0);
+
+	// 3. Short Neutral Goal
+	turn_relative(TURN_TO_SHORT_GOAL_DEG * side_sign);
+	approach_goal(TO_SHORT_GOAL_IN, 80.0);
+	place_pin();
+	drive_distance(BACK_FROM_SHORT_GOAL_IN, chained(80.0));
+
+	// 4. Flip the Quadrant Toggle, then pull clear
+	turn_relative(TURN_TO_TOGGLE_DEG * side_sign);
+	drive_distance(TO_TOGGLE_IN, chained(85.0));
+	flip_toggle();
+}
+
+// Routine 3: AWP. Preload on Alliance Goal (2 halves) + 2 Pins on Short Goal (4 halves)
+// = 6 halves on 2 Goals, then off the Perimeter (<SC8>).
+void auton_awp_two_goal_split() {
+	approach_goal(TO_ALLIANCE_GOAL_IN, 85.0);
+	place_pin();
+	drive_distance(BACK_FROM_ALLIANCE_GOAL_IN, chained(85.0));
+
+	// Pin #1 -> Short Neutral Goal
+	turn_relative(TURN_TO_QUADRANT_PIN_DEG);
+	grab_pin(TO_QUADRANT_PIN_IN, 75.0);
+	turn_relative(TURN_TO_SHORT_GOAL_DEG);
+	approach_goal(TO_SHORT_GOAL_IN, 80.0);
+	place_pin();
+	drive_distance(BACK_FROM_SHORT_GOAL_IN, chained(80.0));
+
+	// Pin #2 -> stack on the Short Neutral Goal
+	turn_relative(TURN_TO_SECOND_PIN_DEG);
+	grab_pin(TO_SECOND_PIN_IN, 75.0);
+	turn_relative(-TURN_TO_SECOND_PIN_DEG);
+	approach_goal(TO_SHORT_GOAL_RETURN_IN, 80.0);
+	place_pin();
+
+	// Back clear of the Goal and the Field Perimeter (<SC8>)
+	drive_distance(CLEAR_PERIMETER_IN, power(80.0));
+}
+
+// Routine 4: 60 s Programming Skills. Quadrant 1, then quadrant 2, then park in
+// the Midfield (+8). If anything runs slow, skip straight to the park.
+void auton_skills() {
+	auton_quadrant_goal_and_toggle(1.0);
+
+	if (elapsed_ms() < SKILLS_PARK_DEADLINE_MS - 8000) {
+		turn_relative(-90.0);
+		drive_distance(48.0, power(90.0));
+		grab_pin(18.0, 80.0);
+		turn_relative(90.0);
+		approach_goal(16.0, 80.0);
+		place_pin();
+		drive_distance(-10.0, chained(80.0));
+	}
+
+	// Pins touching the robot at the end score 0: make sure nothing is held.
+	set_claw(false);
+	control_intake(0);
+	turn_relative(-135.0);
+	drive_distance(34.0, power(90.0));
+}
+
+}  // namespace
+
+std::uint32_t run_auton_routine(int index) {
+	auton_start_ms = pros::millis();
+	set_pose(0.0, 0.0, 0.0);  // the robot may have been rotated since the IMU calibrated
+
+	switch (index) {
+		case 0: auton_safe_preload(); break;
+		case 1: auton_quadrant_goal_and_toggle(1.0); break;
+		case 2: auton_quadrant_goal_and_toggle(-1.0); break;
+		case 3: auton_awp_two_goal_split(); break;
+		case 4: auton_skills(); break;
+		case 5: break;
+		default: auton_safe_preload(); break;
+	}
+
+	stop_drive();
+	control_intake(0);
+	const std::uint32_t t = elapsed_ms();
+	std::printf("[auton] %s finished in %lu ms\n", AUTON_NAMES[(index >= 0 && index < NUM_AUTONS) ? index : 0],
+	            static_cast<unsigned long>(t));
+	return t;
+}
+
+void odom_out_and_back_test() {
+	set_pose(0.0, 0.0, 0.0);
+	// Outbound route
+	drive_forward_inches(30.0, 90.0);
+	turn_relative(-45.0, 90.0);
+	drive_forward_inches(50.0, 90.0);
+	turn_relative(90.0, 90.0);
+	drive_forward_inches(25.0, 90.0);
+	// Return route
+	drive_forward_inches(-25.0, 90.0);
+	turn_relative(-90.0, 90.0);
+	drive_forward_inches(-50.0, 90.0);
+	turn_relative(45.0, 90.0);
+	drive_forward_inches(-30.0, 90.0);
+
+	const Pose p = get_pose();
+	std::printf("[odom test] end x=%.2f y=%.2f h=%.2f (ideal 0,0,0)\n", p.x, p.y, p.heading);
+	pros::lcd::print(6, "Odom end: x%.1f y%.1f h%.1f", p.x, p.y, p.heading);
+}

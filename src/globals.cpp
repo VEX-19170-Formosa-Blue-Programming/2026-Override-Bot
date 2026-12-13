@@ -8,12 +8,18 @@
 // GLOBAL VARIABLES & CONSTANTS
 // ---------------------------------------
 
-std::uint32_t frame_count = 0;
 const float ROBOT_SPEED = 1.0f;
 extern const float WHEEL_DIAMETER_INCHES = 2.75f;  // Diameter of the drive wheels in inches
 extern const float DRIVE_GEAR_RATIO = 1.1538f;       // External gear ratio (motor turns per wheel turn)
 extern const float DRIVE_TOLERANCE_INCHES = 0.5f;  // Stop tolerance for linear drive in inches
 extern const float TURN_TOLERANCE_DEGREES = 1.5f;  // Stop tolerance for IMU turns in degrees
+
+// IMU gain correction. Calibrate: spin the robot exactly 10 full turns by hand,
+// read the LCD "Rot" value R, then set IMU_SCALE = 3600 / R. (Most IMUs read 0.5-1.5% low.)
+extern const float IMU_SCALE = 1.0f;
+
+// Joystick values with magnitude at or below this are treated as zero (stops drift/creep).
+extern const int DRIVER_DEADBAND = 5;
 
 // Linear drive PID (error is in INCHES, output is motor power -127..127)
 extern const float DRIVE_PID_KP = 8.0f;
@@ -21,12 +27,18 @@ extern const float DRIVE_PID_KI = 0.2f;
 extern const float DRIVE_PID_KD = 0.6f;
 extern const float DRIVE_PID_MAX_POWER = 100.0f;
 extern const float DRIVE_PID_MAX_INTEGRAL_OUTPUT = 15.0f;
-extern const std::uint32_t DRIVE_PID_TIMEOUT_MS = 3500; //3500
+extern const float DRIVE_PID_INTEGRAL_ZONE_INCHES = 3.0f;  // Integral only builds this close to target (no windup on long drives)
+extern const float DRIVE_MIN_POWER = 8.0f;        // Static-friction floor: below this the robot cannot creep the last half inch
+extern const float DRIVE_SLEW_PER_10MS = 10.0f;   // Max power increase per 10 ms (0 -> 100 in 0.1 s). Stops wheel slip at launch
+extern const std::uint32_t DRIVE_PID_TIMEOUT_MS = 3500;  // Hard cap for any single drive
+extern const std::uint32_t DRIVE_TIMEOUT_BASE_MS = 600;  // Per-drive timeout = base + inches * per-inch (capped above)
+extern const float DRIVE_TIMEOUT_MS_PER_INCH = 35.0f;
 extern const std::uint32_t DRIVE_PID_SETTLE_TIME_MS = 50;
 
 // Heading-hold PID while driving straight (fights drift using IMU)
 extern const float HEADING_PID_KP = 2.2f;
 extern const float HEADING_PID_KD = 0.15f;
+extern const float HEADING_MAX_CORRECTION = 30.0f;
 
 // Point-turn PID (error is in DEGREES from IMU, output is motor power -127..127)
 extern const float TURN_PID_KP = 3.0f;
@@ -34,8 +46,17 @@ extern const float TURN_PID_KI = 0.0f;
 extern const float TURN_PID_KD = 0.15f;
 extern const float TURN_PID_MAX_POWER = 90.0f;
 extern const float TURN_PID_MAX_INTEGRAL_OUTPUT = 15.0f;
-extern const std::uint32_t TURN_PID_TIMEOUT_MS = 1800;
+extern const float TURN_PID_INTEGRAL_ZONE_DEGREES = 5.0f;
+extern const float TURN_MIN_POWER = 10.0f;        // Static-friction floor so turns never stall 2-3 deg short
+extern const std::uint32_t TURN_PID_TIMEOUT_MS = 1800;   // Hard cap for any single turn
+extern const std::uint32_t TURN_TIMEOUT_BASE_MS = 500;   // Per-turn timeout = base + degrees * per-degree (capped above)
+extern const float TURN_TIMEOUT_MS_PER_DEGREE = 8.0f;
 extern const std::uint32_t TURN_PID_SETTLE_TIME_MS = 100;
+
+// Stall detection (ends a motion that has stopped moving, after the launch period)
+extern const float STALL_SPEED_INCHES_PER_SEC = 1.0f;
+extern const float STALL_SPEED_DEGREES_PER_SEC = 5.0f;
+extern const std::uint32_t STALL_TIME_MS = 250;
 
 // Measure both encoder positions from one reference before enabling arm movement.
 // Lift configuration
@@ -44,6 +65,7 @@ extern const float ARM_UPPER_POSITION_DEGREES = 72.0f;
 
 // Lift proportional controller
 extern const float LIFT_KP = 0.8f;
+extern const float LIFT_MIN_POWER = 12.0f;  // Floor so the arm cannot hang just outside tolerance until timeout
 
 // Lift motor power limits
 extern const int LIFT_MANUAL_POWER = 127;
