@@ -100,6 +100,12 @@ namespace AutonTuning {
 	// Claw timings (pneumatic)
 	constexpr std::uint32_t CLAW_CLOSE_MS       = 200;   // grip fully closed before lifting
 	constexpr std::uint32_t CLAW_RELEASE_MS     = 250;   // claw fully open before lifting off the Goal
+	// Going from a Goal straight to a Pin: start lowering this far into the back-off,
+	// so the arm is already down when the pickup starts and the robot need not stop.
+	constexpr double LOWER_AFTER_BACKOFF_IN     = 4.0;
+	// Arm within this of the ground at pickup start => roll into the slow zone without
+	// stopping. If Pins tip over on the robot, set this to -1.0 to always stop first.
+	constexpr double ARM_DOWN_TOL_DEG           = 3.0;
 	constexpr std::uint32_t LIFT_CLEAR_TIMEOUT_MS = 800;
 
 	// Chaining: back-offs hand over to the next turn this close to their target
@@ -156,12 +162,22 @@ bool drive_claw_first(double inches, const MotionOptions &opts) {
 // Robot is at the Goal (claw over it). Lower to release height, open the claw and
 // let the Pin drop, then start raising. Returns once the claw is clear of the Pin,
 // with the arm still rising.
-void place_pin() {
+void place_pin(double raise_to = LIFT_CARRY_DEG) {
 	lift_to_position(LIFT_PLACE_DEG);  // usually already there (set during the approach)
 	set_claw(false);
 	pros::delay(CLAW_RELEASE_MS);
-	lift_set_target(LIFT_CARRY_DEG);
+	lift_set_target(raise_to);
 	wait_lift_above(LIFT_CLEAR_DEG, LIFT_CLEAR_TIMEOUT_MS);
+}
+
+// place_pin + back off, when the next thing is a Pin pickup: the arm drops to the
+// ground during the back-off (after LOWER_AFTER_BACKOFF_IN, clear of the Goal).
+void place_and_back_off_for_pickup(double back_in, double max_power) {
+	place_pin();  // aim for carry height: the arm passes LIFT_CLEAR_DEG at full speed
+	MotionOptions o = chained(max_power);
+	o.trigger_at = std::min(LOWER_AFTER_BACKOFF_IN, std::fabs(back_in));
+	o.on_trigger = [] { lift_set_target(LIFT_GROUND_DEG); };
+	drive_claw_first(back_in, o);
 }
 
 // Back the claw `drive_in` inches into a STANDING Pin and grip it. Precise on
@@ -170,11 +186,14 @@ void place_pin() {
 // The arm starts rising to carry height in the background.
 void grab_pin(double drive_in, double max_power = 75.0) {
 	set_claw(false);
+	const double pos = get_lift_position();
+	const bool arm_down = !lift_moving() && std::isfinite(pos) && std::fabs(pos - LIFT_GROUND_DEG) <= ARM_DOWN_TOL_DEG;
 	lift_set_target(LIFT_GROUND_DEG);
 	const double fast_in = drive_in - PIN_SLOW_ZONE_IN;
-	// Not chained: if the arm is still lowering, the robot must be stopped while it
-	// waits, not rolling toward the Pin.
-	if (fast_in > 0.0) drive_claw_first(fast_in, power(max_power));
+	// If the arm is still lowering, the fast segment must stop (not chain) so the
+	// robot waits while stopped, not rolling toward the Pin. If the arm is already
+	// down (place_and_back_off_for_pickup), roll straight into the slow zone.
+	if (fast_in > 0.0) drive_claw_first(fast_in, arm_down ? chained(max_power) : power(max_power));
 	lift_wait(ARM_DOWN_WAIT_MS);  // normally already down: the arm lowered during the drive
 	drive_claw_first(std::min(drive_in, PIN_SLOW_ZONE_IN), power(PIN_APPROACH_POWER));
 	set_claw(true);
@@ -187,8 +206,16 @@ void grab_pin(double drive_in, double max_power = 75.0) {
 // last few inches, so the Pin cannot catch the Goal's rim on the way in.
 void approach_goal(double drive_in, double max_power) {
 	MotionOptions o = power(max_power);
-	o.trigger_at = std::max(0.0, std::fabs(drive_in) - LOWER_BEFORE_GOAL_IN);
-	o.on_trigger = [] { lift_set_target(LIFT_PLACE_DEG); };
+	const double arm = get_lift_position();
+	if (std::isfinite(arm) && arm < LIFT_PLACE_DEG) {
+		// Arm below release height (e.g. at rest holding the Preload): raise now.
+		// Lifting early can't make the Pin catch the rim, and waiting for it at the
+		// Goal cost ~0.5 s.
+		lift_set_target(LIFT_PLACE_DEG);
+	} else {
+		o.trigger_at = std::max(0.0, std::fabs(drive_in) - LOWER_BEFORE_GOAL_IN);
+		o.on_trigger = [] { lift_set_target(LIFT_PLACE_DEG); };
+	}
 	drive_claw_first(drive_in, o);
 }
 
@@ -222,8 +249,7 @@ void auton_safe_preload(double side_sign) {
 void auton_quadrant_goal_and_toggle(double side_sign) {
 	// 1. Preload onto the Alliance Goal
 	approach_goal(TO_ALLIANCE_GOAL_IN, 85.0);
-	place_pin();
-	drive_claw_first(BACK_FROM_ALLIANCE_GOAL_IN, chained(85.0));
+	place_and_back_off_for_pickup(BACK_FROM_ALLIANCE_GOAL_IN, 85.0);
 
 	// 2. Collect the nearby Quadrant Pin (staying behind the Autonomous Line <SG7>)
 	turn_relative(TURN_TO_QUADRANT_PIN_DEG * side_sign);
@@ -246,8 +272,7 @@ void auton_quadrant_goal_and_toggle(double side_sign) {
 // side_sign mirrors every turn: +1 = "R" start tile, -1 = "L" start tile.
 void auton_awp_two_goal_split(double side_sign) {
 	approach_goal(TO_ALLIANCE_GOAL_IN, 85.0);
-	place_pin();
-	drive_claw_first(BACK_FROM_ALLIANCE_GOAL_IN, chained(85.0));
+	place_and_back_off_for_pickup(BACK_FROM_ALLIANCE_GOAL_IN, 85.0);
 
 	// Pin #1 -> Short Neutral Goal
 	turn_relative(TURN_TO_QUADRANT_PIN_DEG * side_sign);
@@ -258,8 +283,7 @@ void auton_awp_two_goal_split(double side_sign) {
 	// here. (Undoing the -65 deg turn would only restore the heading: the robot would
 	// drive parallel to its first approach and pass ~14 in beside the Goal.)
 	const Pose short_goal = get_pose();
-	place_pin();
-	drive_claw_first(BACK_FROM_SHORT_GOAL_IN, chained(80.0));
+	place_and_back_off_for_pickup(BACK_FROM_SHORT_GOAL_IN, 80.0);
 
 	// Pin #2 -> stack on the Short Neutral Goal
 	turn_relative(TURN_TO_SECOND_PIN_DEG * side_sign);
