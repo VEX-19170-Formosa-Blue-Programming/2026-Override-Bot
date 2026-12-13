@@ -172,7 +172,7 @@ void approach_goal(double drive_in, double max_power) {
 void flip_toggle() {
 	drive_timed(75, 75, 300);  // bump the toggle
 	drive_timed(40, 40, 150);  // keep pressure to finish the flip
-	drive_distance(-6.0, power(80.0));
+	drive_distance(CLEAR_PERIMETER_IN, power(80.0));  // same clearance as the other routine ends
 }
 
 // ---------------------------------------
@@ -272,6 +272,15 @@ std::uint32_t run_auton_routine(int index) {
 	auton_start_ms = pros::millis();
 	set_pose(0.0, 0.0, 0.0);  // the robot may have been rotated since the IMU calibrated
 
+	// Without a calibrated lift every lift target is refused, so the routines would
+	// open the claw / clamp at an unknown arm height. The arm is at rest at the start
+	// of auton, so retry once; if it still fails, don't move.
+	if (index != AUTON_DO_NOTHING && !lift_limits_configured() && !initialize_lift()) {
+		std::printf("[auton] lift not calibrated: skipping routine %d\n", index);
+		pros::lcd::set_text(4, "AUTON SKIPPED: lift not init");
+		return elapsed_ms();
+	}
+
 	switch (index) {
 		case 0: auton_safe_preload(1.0); break;
 		case 1: auton_safe_preload(-1.0); break;
@@ -280,7 +289,7 @@ std::uint32_t run_auton_routine(int index) {
 		case 4: auton_awp_two_goal_split(1.0); break;
 		case 5: auton_awp_two_goal_split(-1.0); break;
 		case 6: auton_skills(); break;
-		case 7: break;
+		case AUTON_DO_NOTHING: break;
 		default: auton_safe_preload(1.0); break;
 	}
 
